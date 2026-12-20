@@ -18,9 +18,9 @@ Parameters:
   RegistrationCode:
     Type: String
     NoEcho: true
-    AllowedPattern: "^gsr_[A-Za-z0-9_-]{32}$"
+    AllowedPattern: "^gsv_[A-Za-z0-9_-]{32}$"
     ConstraintDescription: >-
-      the one-time code from Guardara AI (account page, Scans, Scanner VM), starting with gsr_
+      the one-time code from Guardara AI (account page, Scans, Scanner VM), starting with gsv_
     Description: >-
       The one-time registration code from Guardara AI. The instance trades it for its own token
       when it first starts; the code then no longer works.

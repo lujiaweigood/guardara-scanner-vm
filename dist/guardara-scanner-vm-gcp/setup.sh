@@ -5,7 +5,7 @@
 #
 #   GUARDARA_CLOUD               aws, azure or gcp
 #   GUARDARA_URL                 Guardara AI's address, such as https://www.guardara.ai
-#   GUARDARA_REGISTRATION_CODE   the one-time gsr_ code from the account's page in Guardara AI
+#   GUARDARA_REGISTRATION_CODE   the one-time gsv_ code from the account's page in Guardara AI
 #
 # It reads where it runs from the cloud's metadata service (account, subscription or project,
 # region and instance), trades the code for the scanner's own token at Guardara AI
@@ -90,7 +90,7 @@ metadata() {
 # Trades the registration code for the scanner's token. A refusal (a wrong, used or expired
 # code, or a VM in another account) stops here; a network error or a busy server is retried.
 register() {
-  [[ "$code" =~ ^gsr_[A-Za-z0-9_-]{32}$ ]] ||
+  [[ "$code" =~ ^gsv_[A-Za-z0-9_-]{32}$ ]] ||
     fail "GUARDARA_REGISTRATION_CODE is missing or malformed: make a registration code on the account's page in Guardara AI and deploy the scanner VM with it"
   CODE="$code" CLOUD="$cloud" ACCOUNT="$account" REGION="$region" INSTANCE="$instance" python3 -c '
 import json, os

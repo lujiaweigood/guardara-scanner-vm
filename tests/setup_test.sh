@@ -10,8 +10,8 @@ set -uo pipefail
 
 HERE=$(cd "$(dirname "$0")" && pwd)
 SETUP="$HERE/../scanner/setup.sh"
-CODE=gsr_TESTtestTESTtestTESTtestTESTtest
-CODE2=gsr_NEWcodeNEWcodeNEWcodeNEWcode0000
+CODE=gsv_TESTtestTESTtestTESTtestTESTtest
+CODE2=gsv_NEWcodeNEWcodeNEWcodeNEWcode0000
 TOKEN=gas_tokenTOKENtokenTOKENtokenTOKENxy
 TOKEN2=gas_secondSECONDsecondSECONDsecondSE
 passed=0
@@ -223,7 +223,7 @@ rm -rf "$T"
 
 name="bad settings stop before anything happens"
 for bad in "nope|$CODE|https://guardara.example" "aws|$CODE|http://guardara.example" "aws|$CODE|https://guardara.example/path" \
-  "aws|gsr_short|https://guardara.example" "aws||https://guardara.example"; do
+  "aws|gsv_short|https://guardara.example" "aws||https://guardara.example"; do
   world
   IFS='|' read -r c k u <<<"$bad"
   run_setup "$c" "$k" "$u"

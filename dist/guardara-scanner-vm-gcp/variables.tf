@@ -13,13 +13,13 @@ variable "region" {
 }
 
 variable "registration_code" {
-  description = "The one-time registration code from Guardara AI (account page, Scans, Scanner VM), starting with gsr_. Not needed to destroy."
+  description = "The one-time registration code from Guardara AI (account page, Scans, Scanner VM), starting with gsv_. Not needed to destroy."
   type        = string
   default     = ""
   sensitive   = true
   validation {
-    condition     = var.registration_code == "" || can(regex("^gsr_[A-Za-z0-9_-]{32}$", var.registration_code))
-    error_message = "registration_code is the gsr_ code from Guardara AI."
+    condition     = var.registration_code == "" || can(regex("^gsv_[A-Za-z0-9_-]{32}$", var.registration_code))
+    error_message = "registration_code is the gsv_ code from Guardara AI."
   }
 }
 

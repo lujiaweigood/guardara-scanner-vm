@@ -6,7 +6,7 @@ Context for AI coding agents and new engineers.
 
 The templates for the optional Guardara scanner VM: one VM in a customer's own AWS account, Azure
 subscription or Google Cloud project that takes that account's disk scans for Guardara AI
-(`lujiaweigood/guardara`). The VM registers with a one-time `gsr_` code from the account's page,
+(`lujiaweigood/guardara`). The VM registers with a one-time `gsv_` code from the account's page,
 gets its own `gas_` scanner token, installs Guardara Sensor (`lujiaweigood/guardara-standalone`)
 and runs `guardara-node hosted-scan` with `GUARDARA_HOSTED_DISKS=1`.
 
@@ -37,7 +37,7 @@ CI (`.github/workflows/ci.yml`) runs all of these. A tag `v*` publishes a releas
 
 - **The code and the token are secrets.** setup.sh never puts them on a command line or in a log:
   the code goes in a request body file, the token in a root-only file (0600) and a header file.
-  Never print, commit or paste a real `gsr_` or `gas_` value; the tests use obvious fakes.
+  Never print, commit or paste a real `gsv_` or `gas_` value; the tests use obvious fakes.
 - **Least privilege.** The VM's permissions are what disk scanning needs, scoped to the region,
   to resources tagged or labelled `guardara-scan=true`, and to attaching to itself. Don't widen
   them without saying why in the PR.

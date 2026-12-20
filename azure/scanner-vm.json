@@ -9,7 +9,7 @@
       "type": "securestring",
       "minLength": 36,
       "maxLength": 36,
-      "metadata": { "description": "The one-time registration code from Guardara AI (account page, Scans, Scanner VM), starting with gsr_. The VM trades it for its own token; deploying again with a new code registers it again." }
+      "metadata": { "description": "The one-time registration code from Guardara AI (account page, Scans, Scanner VM), starting with gsv_. The VM trades it for its own token; deploying again with a new code registers it again." }
     },
     "guardaraUrl": {
       "type": "string",
