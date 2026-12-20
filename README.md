@@ -175,9 +175,11 @@ cfn-lint dist/aws-scanner-vm.yaml
 (cd dist/guardara-scanner-vm-gcp && terraform init -backend=false && terraform validate)
 ```
 
-CI runs all of these. Tag a version (`git tag v1.2.3 && git push origin v1.2.3`) to publish a
-release; Guardara AI's commands always download the latest release. The repository must be public
-for those downloads to work.
+CI runs all of these. To publish a release, push a tag (`git tag v1.2.3 && git push origin v1.2.3`)
+or publish a release with a new `v*` tag on GitHub's Releases page; either way the release workflow
+checks the templates and attaches them. The manual steps above download the latest release, so the
+repository must be public for them. Guardara AI serves its own copy of `dist/`, vendored into the
+console, so a release changes what Guardara AI deploys only once the console vendors it again.
 
 The registration protocol is Guardara AI's `POST /api/scanner/register` with
 `{code, cloud, account, region, instance}`; it answers with the scanner's `gas_` token, or an error
