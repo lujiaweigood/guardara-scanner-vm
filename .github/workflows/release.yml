@@ -1,11 +1,19 @@
 name: Release
 
-# Tag a version (git tag v1.2.3 && git push origin v1.2.3) to publish the templates. Guardara AI's
-# commands download them from the latest release:
+# Publishes the templates as a release's assets, downloaded from the latest release:
 #   https://github.com/lujiaweigood/guardara-scanner-vm/releases/latest/download/<asset>
+# Either push a tag (git tag v1.2.3 && git push origin v1.2.3), which makes the release, or publish
+# a release with a new v* tag on GitHub's Releases page, which this attaches the assets to.
 on:
   push:
     tags: ["v*"]
+  release:
+    types: [published]
+
+# A release published on the web page can also push its tag; one run at a time per tag.
+concurrency:
+  group: release-${{ github.ref_name }}
+  cancel-in-progress: false
 
 permissions:
   contents: write
@@ -14,6 +22,7 @@ jobs:
   release:
     name: Publish the templates
     runs-on: ubuntu-latest
+    if: startsWith(github.ref_name, 'v')
     steps:
       - uses: actions/checkout@v4
 
@@ -35,5 +44,10 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" out/* --verify-tag --title "$GITHUB_REF_NAME" \
-            --notes "Scanner VM templates for AWS (aws-scanner-vm.yaml), Azure (azure-scanner-vm.json) and Google Cloud (gcp-scanner-vm.tar.gz). See the README for what they make and how to remove them."
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" out/* --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" out/* --verify-tag --title "$GITHUB_REF_NAME" \
+              --notes "Scanner VM templates for AWS (aws-scanner-vm.yaml), Azure (azure-scanner-vm.json) and Google Cloud (gcp-scanner-vm.tar.gz). See the README for what they make and how to remove them."
+          fi
+          gh release view "$GITHUB_REF_NAME" --json assets --jq '.assets[].name'

@@ -13,11 +13,13 @@ and runs `guardara-node hosted-scan` with `GUARDARA_HOSTED_DISKS=1`.
 - `scanner/setup.sh`: the first-boot setup, the same on every cloud. Edit it here only.
 - `aws/`, `azure/`, `gcp/`: the template sources. `tools/render.py` puts setup.sh into each and
   writes `dist/`, which is committed and released as is.
-- Guardara AI's commands (`shared/scannerVm.ts` in the console) download
-  `releases/latest/download/{aws-scanner-vm.yaml,azure-scanner-vm.json,gcp-scanner-vm.tar.gz}`, and
-  pass `RegistrationCode`/`GuardaraUrl` (AWS), `registrationCode`/`guardaraUrl` (Azure) and
-  `project`/`region`/`registration_code`/`guardara_url` (Terraform). Keep those names, the asset
-  names and the `guardara-scanner-vm-gcp/` directory in the tarball, or change the console with them.
+- Guardara AI vendors `dist/` (the console's `scripts/vendor-scanner-vm.sh`, into
+  `server/assets/scanner-vm` with a `SOURCE` file naming the commit), serves it as
+  `/api/downloads/scanner-vm/{aws-scanner-vm.yaml,azure-scanner-vm.json,gcp-scanner-vm.tar.gz}`, and
+  its commands (`shared/scannerVm.ts` in the console) pass `RegistrationCode`/`GuardaraUrl` (AWS),
+  `registrationCode`/`guardaraUrl` (Azure) and `project`/`region`/`registration_code`/`guardara_url`
+  (Terraform). Keep those names, the asset names and the `guardara-scanner-vm-gcp/` directory in the
+  tarball, or change the console with them.
 
 ## Build and test
 
@@ -30,7 +32,8 @@ cfn-lint dist/aws-scanner-vm.yaml
 (cd dist/guardara-scanner-vm-gcp && terraform fmt -check && terraform init -backend=false && terraform validate)
 ```
 
-CI (`.github/workflows/ci.yml`) runs all of these. A tag `v*` publishes a release
+CI (`.github/workflows/ci.yml`) runs all of these. A `v*` tag, pushed or made by
+publishing a release on GitHub's Releases page, publishes the release assets
 (`.github/workflows/release.yml`); releasing needs the owner's go-ahead.
 
 ## Rules
