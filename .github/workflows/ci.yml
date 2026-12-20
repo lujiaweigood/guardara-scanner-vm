@@ -1,0 +1,49 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Templates and setup script
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: dist/ is what the sources make
+        run: python3 tools/render.py --check
+
+      - name: shellcheck
+        run: shellcheck scanner/setup.sh tests/setup_test.sh
+
+      - name: setup.sh tests
+        run: tests/setup_test.sh
+
+      - name: Template checks
+        run: python3 tests/check_templates.py
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: cfn-lint (AWS)
+        run: |
+          pip install --quiet cfn-lint==1.64.0
+          cfn-lint dist/aws-scanner-vm.yaml
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.9.8
+          terraform_wrapper: false
+
+      - name: terraform fmt and validate (Google Cloud)
+        working-directory: dist/guardara-scanner-vm-gcp
+        run: |
+          terraform fmt -check -recursive
+          terraform init -backend=false -input=false
+          terraform validate

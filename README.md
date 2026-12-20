@@ -1,3 +1,184 @@
 # Guardara scanner VM
 
-Templates for an optional disk scanner VM in your own AWS account, Azure subscription or Google Cloud project, for Guardara AI.
+An optional disk scanner for a cloud account connected to [Guardara AI](https://www.guardara.ai): one
+small VM in your own AWS account, Azure subscription or Google Cloud project. It snapshots the
+disks of the VMs in its region, reads the snapshots there with its own permissions, deletes them,
+and sends Guardara AI the results only (packages, vulnerabilities, OS configuration checks, leaked
+keys, malware indicators). Disk contents never leave your account.
+
+Without it, Guardara AI still scans the account's configuration, and Guardara's own scanners take
+its disk scans where Guardara runs them. With a scanner VM the disk scans run in your account
+instead. You don't install anything on your own VMs.
+
+| | AWS | Azure | Google Cloud |
+| --- | --- | --- | --- |
+| Template | `aws-scanner-vm.yaml` (CloudFormation) | `azure-scanner-vm.json` (ARM, subscription scope) | `gcp-scanner-vm.tar.gz` (Terraform) |
+| The VM | EC2 `t3.medium` (Amazon Linux 2023) | `Standard_B2s` (Ubuntu 24.04) | `e2-medium` (Ubuntu 24.04) |
+| Scans as | its instance role | its system-assigned managed identity | its own service account |
+| Network | a VPC of its own; outbound HTTPS only | a VNet of its own; outbound HTTP(S) only | a VPC network of its own; outbound HTTP(S) only |
+| Inbound access | none (Session Manager works) | none | none (OS Login, no project SSH keys) |
+
+Your cloud bills you for the VM, its disk and its temporary snapshots. Each template lets you pick
+a bigger size.
+
+## Deploy it
+
+1. In Guardara AI, open the cloud account's page and find **Scanner VM (optional)**. Pick the
+   region to scan and choose **Show the setup command**. The command carries a one-time
+   registration code that works for 24 hours.
+2. Copy the commands the page shows and run them in the cloud's own shell (AWS CloudShell, Azure
+   Cloud Shell in Bash, or Google Cloud Shell). They look like this:
+
+   **AWS**
+
+   ```sh
+   curl -fsSLO https://github.com/lujiaweigood/guardara-scanner-vm/releases/latest/download/aws-scanner-vm.yaml
+   aws cloudformation deploy --region <region> --stack-name guardara-scanner-vm \
+     --template-file aws-scanner-vm.yaml --capabilities CAPABILITY_IAM \
+     --parameter-overrides RegistrationCode=<code> GuardaraUrl=https://www.guardara.ai
+   ```
+
+   **Azure**
+
+   ```sh
+   curl -fsSLO https://github.com/lujiaweigood/guardara-scanner-vm/releases/latest/download/azure-scanner-vm.json
+   az account set --subscription <subscription-id>
+   az deployment sub create --name guardara-scanner-vm --location <region> \
+     --template-file azure-scanner-vm.json \
+     --parameters registrationCode=<code> guardaraUrl=https://www.guardara.ai
+   ```
+
+   **Google Cloud**
+
+   ```sh
+   curl -fsSL https://github.com/lujiaweigood/guardara-scanner-vm/releases/latest/download/gcp-scanner-vm.tar.gz | tar -xz && cd guardara-scanner-vm-gcp
+   terraform init -input=false
+   terraform apply -var project=<project-id> -var region=<region> \
+     -var registration_code=<code> -var guardara_url=https://www.guardara.ai
+   ```
+
+   Keep the `guardara-scanner-vm-gcp` directory: its `terraform.tfstate` is how you replace or
+   remove the VM later. Cloud Shell keeps your home directory.
+
+3. When the VM first starts it reads where it runs from the cloud's metadata service, trades the
+   code for its own scanner token at Guardara AI, installs Guardara Sensor (checked against the
+   release's `SHA256SUMS`), downloads the vulnerability advisories and starts. This takes a few
+   minutes. The account's page then shows **Scanner VM in &lt;region&gt;**, and the account's disk
+   scans run on it.
+
+The registration works only from the account it was made for: a VM in another account, subscription
+or project is refused, and the code stays usable for the right one.
+
+## What it is allowed to do
+
+The templates give the VM only what disk scanning needs:
+
+- **AWS**: describe instances, volumes and snapshots in its region; make snapshots and volumes
+  tagged `guardara-scan` and delete only those; attach them to itself only; use KMS keys through
+  EC2 for encrypted volumes; and the IAM reads that tell Guardara AI whose access key it found on a
+  disk (`GetAccessKeyLastUsed`, the user's and groups' policies). `AmazonSSMManagedInstanceCore`
+  lets you reach it with Session Manager.
+- **Azure**: two custom roles. *Guardara Scanner VM Disk Reader* (read VMs and disks) on the
+  subscription, and *Guardara Scanner VM Disk Operator* (make, attach and delete snapshots and
+  disks) on the scanner's own resource group only.
+- **Google Cloud**: a custom role `guardaraScannerVm` on the project: list instances and disks,
+  make and delete snapshots and disks, attach disks to itself, and read service account keys and the
+  project's IAM policy (to tell Guardara AI whose key it found on a disk).
+
+It accepts no inbound connections. It talks to Guardara AI (to register, ask for scan jobs and
+send results), to GitHub (Guardara Sensor's release, through Guardara AI's download links), to the
+vulnerability advisory sources, and to the cloud's own APIs.
+
+## Replace it
+
+To register it again (say you chose **Replace it** in Guardara AI, or the code expired before the VM
+started), make a new code on the account's page and run the same commands with it.
+
+- **AWS** replaces the instance (the code is in its launch template).
+- **Azure** runs setup again on the same VM; it registers with the new code.
+- **Google Cloud** replaces the instance (the code is in its startup script).
+
+A new VM replaces the old one in Guardara AI once it registers. To move it to another region on
+Azure, remove it first (below); on AWS, delete the old region's stack after the new one registers.
+
+## Remove it
+
+Choose **Stop using it** on the account's page in Guardara AI: the VM's token stops working, and
+Guardara's own scanners take the account's disk scans where they run. Then delete the VM, so your
+cloud stops billing you for it:
+
+**AWS**
+
+```sh
+aws cloudformation delete-stack --region <region> --stack-name guardara-scanner-vm
+```
+
+If a scan was running, delete what it left: snapshots and volumes tagged `guardara-scan=true`
+(`aws ec2 describe-snapshots --owner-ids self --filters Name=tag-key,Values=guardara-scan`,
+`aws ec2 describe-volumes --filters Name=tag-key,Values=guardara-scan`).
+
+**Azure**
+
+```sh
+az group delete --name guardara-scanner-vm
+az deployment sub delete --name guardara-scanner-vm
+az deployment sub delete --name guardara-scanner-vm-reader
+az role assignment list --all --query "[?starts_with(roleDefinitionName, 'Guardara Scanner VM')].id" -o tsv | xargs -r az role assignment delete --ids
+az role definition list --custom-role-only --query "[?starts_with(roleName, 'Guardara Scanner VM')].name" -o tsv | xargs -r -n1 az role definition delete --name
+```
+
+Deleting the resource group deletes the VM, its network and any snapshots or disks a scan left.
+
+**Google Cloud**, from the `guardara-scanner-vm-gcp` directory:
+
+```sh
+terraform destroy -var project=<project-id> -var region=<region>
+```
+
+Without that directory, delete the instance `guardara-scanner-vm`, the firewall rules, subnet and
+network `guardara-scanner-vm`, the service account `guardara-scanner-vm@<project-id>.iam.gserviceaccount.com`,
+and the custom role `guardaraScannerVm` in the console or with `gcloud`. Leftover snapshots and disks
+from a running scan are labelled `guardara-scan=true`.
+
+## When it doesn't register
+
+The setup log says why (a refused code, a VM in another account, no way out to the internet). It
+never prints the code or the token.
+
+| | Setup log | Afterwards |
+| --- | --- | --- |
+| AWS | `/var/log/cloud-init-output.log` (Session Manager, or **Get system log**) | `journalctl -u guardara-scanner -u guardara-scanner-update` |
+| Azure | the `guardara-setup` extension's status in the portal, `/var/log/azure/custom-script/handler.log` | the same `journalctl` command |
+| Google Cloud | `journalctl -u google-startup-scripts`, or the serial port output | the same `journalctl` command |
+
+A used or expired code can't be retried: make a new one and deploy again. Guardara Sensor updates
+itself every 6 hours (`guardara-scanner-update.timer`) and refreshes the advisories daily.
+
+## Development
+
+```
+scanner/setup.sh     the first-boot setup, the same on every cloud
+aws/                 CloudFormation source (setup.sh is included at #@include)
+azure/               ARM source (setup.sh goes into variables.setupScript)
+gcp/                 Terraform source (setup.sh is copied beside it)
+tools/render.py      builds dist/ from the sources; --check says whether dist/ is current
+dist/                the templates as released (committed, so they can be reviewed)
+tests/               setup.sh tests (fake cloud and Guardara AI) and template checks
+```
+
+```sh
+tools/render.py              # after changing a source
+tests/setup_test.sh          # needs bash and python3; curl and systemctl are faked
+python3 tests/check_templates.py
+shellcheck scanner/setup.sh tests/setup_test.sh
+cfn-lint dist/aws-scanner-vm.yaml
+(cd dist/guardara-scanner-vm-gcp && terraform init -backend=false && terraform validate)
+```
+
+CI runs all of these. Tag a version (`git tag v1.2.3 && git push origin v1.2.3`) to publish a
+release; Guardara AI's commands always download the latest release. The repository must be public
+for those downloads to work.
+
+The registration protocol is Guardara AI's `POST /api/scanner/register` with
+`{code, cloud, account, region, instance}`; it answers with the scanner's `gas_` token, or an error
+(401 wrong code, 409 wrong account, 410 used or expired, 429 too many tries).

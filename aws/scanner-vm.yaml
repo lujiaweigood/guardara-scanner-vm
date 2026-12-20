@@ -1,0 +1,263 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Guardara scanner VM (github.com/lujiaweigood/guardara-scanner-vm): Guardara's disk scanner on
+  one EC2 instance in this account and region. It snapshots this region's instances, reads the
+  snapshots here with its own instance role, and sends Guardara AI the results only. It runs in a
+  VPC of its own with no inbound access. Register it with a one-time code from the account's page
+  in Guardara AI.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: { default: Guardara AI }
+        Parameters: [RegistrationCode, GuardaraUrl]
+      - Label: { default: The scanner VM }
+        Parameters: [InstanceType]
+
+Parameters:
+  RegistrationCode:
+    Type: String
+    NoEcho: true
+    AllowedPattern: "^gsr_[A-Za-z0-9_-]{32}$"
+    ConstraintDescription: >-
+      the one-time code from Guardara AI (account page, Scans, Scanner VM), starting with gsr_
+    Description: >-
+      The one-time registration code from Guardara AI. The instance trades it for its own token
+      when it first starts; the code then no longer works.
+  GuardaraUrl:
+    Type: String
+    Default: https://www.guardara.ai
+    AllowedPattern: "^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?$"
+    ConstraintDescription: an https:// address with no path
+    Description: Guardara AI's address
+  InstanceType:
+    Type: String
+    Default: t3.medium
+    AllowedValues: [t3.medium, t3.large, t3.xlarge]
+    Description: The scanner's instance type (x86_64). AWS bills it to this account.
+
+Resources:
+  # A network of its own: one public subnet, so the scanner touches none of the account's
+  # networks. Its security group allows no inbound traffic and outbound HTTPS only.
+  Vpc:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.248.0.0/24
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags:
+        - { Key: Name, Value: guardara-scanner-vm }
+        - { Key: CreatedBy, Value: guardara-scanner-vm }
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags:
+        - { Key: Name, Value: guardara-scanner-vm }
+        - { Key: CreatedBy, Value: guardara-scanner-vm }
+  GatewayAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref Vpc
+      InternetGatewayId: !Ref InternetGateway
+  Subnet:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.248.0.0/26
+      AvailabilityZone: !Select [0, !GetAZs ""]
+      MapPublicIpOnLaunch: false
+      Tags:
+        - { Key: Name, Value: guardara-scanner-vm }
+        - { Key: CreatedBy, Value: guardara-scanner-vm }
+  RouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+      Tags:
+        - { Key: Name, Value: guardara-scanner-vm }
+        - { Key: CreatedBy, Value: guardara-scanner-vm }
+  DefaultRoute:
+    Type: AWS::EC2::Route
+    DependsOn: GatewayAttachment
+    Properties:
+      RouteTableId: !Ref RouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref InternetGateway
+  SubnetRoutes:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref Subnet
+      RouteTableId: !Ref RouteTable
+  SecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: "Guardara scanner VM: no inbound access; outbound HTTPS to Guardara AI and AWS only"
+      VpcId: !Ref Vpc
+      SecurityGroupEgress:
+        - { IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 0.0.0.0/0, Description: HTTPS }
+      Tags:
+        - { Key: Name, Value: guardara-scanner-vm }
+        - { Key: CreatedBy, Value: guardara-scanner-vm }
+
+  # The instance's own permissions. AmazonSSMManagedInstanceCore lets an admin open a Session
+  # Manager shell on it (there is no SSH). The disk policy below is everything else.
+  InstanceRole:
+    Type: AWS::IAM::Role
+    Properties:
+      Description: Guardara scanner VM in this account (scans this region's instance disks in place)
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: ec2.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub "arn:${AWS::Partition}:iam::aws:policy/AmazonSSMManagedInstanceCore"
+      Tags:
+        - { Key: CreatedBy, Value: guardara-scanner-vm }
+  InstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles: [!Ref InstanceRole]
+
+  # Disk scans: snapshot an instance's volume, restore it as a volume attached to the scanner only,
+  # read it, and delete both. Everything the scanner makes is tagged guardara-scan, and it can
+  # attach, detach and delete nothing else. It cannot change, stop or detach anything from the
+  # instances it scans. The same permissions as Guardara Sensor's deploy/iam/snapshot-scanner-role.yaml.
+  DiskScanPolicy:
+    Type: AWS::IAM::Policy
+    Properties:
+      PolicyName: GuardaraScannerVmDiskScans
+      Roles: [!Ref InstanceRole]
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: Describe
+            Effect: Allow
+            Action: [ec2:DescribeInstances, ec2:DescribeVolumes, ec2:DescribeSnapshots]
+            Resource: "*"
+          - Sid: SnapshotVolumes
+            Effect: Allow
+            Action: ec2:CreateSnapshot
+            Resource: !Sub "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:volume/*"
+          - Sid: CreateTaggedSnapshots
+            Effect: Allow
+            Action: ec2:CreateSnapshot
+            Resource: !Sub "arn:${AWS::Partition}:ec2:${AWS::Region}::snapshot/*"
+            Condition: { StringEquals: { "aws:RequestTag/guardara-scan": "true" } }
+          - Sid: CreateTaggedVolumes
+            Effect: Allow
+            Action: ec2:CreateVolume
+            Resource: !Sub "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:volume/*"
+            Condition: { StringEquals: { "aws:RequestTag/guardara-scan": "true" } }
+          - Sid: FromScanSnapshotsOnly
+            Effect: Allow
+            Action: ec2:CreateVolume
+            Resource: !Sub "arn:${AWS::Partition}:ec2:${AWS::Region}::snapshot/*"
+            Condition: { StringEquals: { "aws:ResourceTag/guardara-scan": "true" } }
+          - Sid: TagOnCreateOnly
+            Effect: Allow
+            Action: ec2:CreateTags
+            Resource:
+              - !Sub "arn:${AWS::Partition}:ec2:${AWS::Region}::snapshot/*"
+              - !Sub "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:volume/*"
+            Condition: { StringEquals: { "ec2:CreateAction": [CreateSnapshot, CreateVolume] } }
+          - Sid: AttachScanVolumes
+            Effect: Allow
+            Action: [ec2:AttachVolume, ec2:DetachVolume]
+            Resource: !Sub "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:volume/*"
+            Condition: { StringEquals: { "aws:ResourceTag/guardara-scan": "true" } }
+          - Sid: ToTheScannerOnly
+            Effect: Allow
+            Action: [ec2:AttachVolume, ec2:DetachVolume]
+            Resource: !Sub "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:instance/${Scanner}"
+          - Sid: DeleteScanVolumes
+            Effect: Allow
+            Action: ec2:DeleteVolume
+            Resource: !Sub "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:volume/*"
+            Condition: { StringEquals: { "aws:ResourceTag/guardara-scan": "true" } }
+          - Sid: DeleteScanSnapshots
+            Effect: Allow
+            Action: ec2:DeleteSnapshot
+            Resource: !Sub "arn:${AWS::Partition}:ec2:${AWS::Region}::snapshot/*"
+            Condition: { StringEquals: { "aws:ResourceTag/guardara-scan": "true" } }
+          # Volumes encrypted with a customer managed key: EBS uses the key on the scanner's behalf.
+          - Sid: GrantsForEncryptedVolumes
+            Effect: Allow
+            Action: kms:CreateGrant
+            Resource: "*"
+            Condition:
+              StringEquals: { "kms:ViaService": !Sub "ec2.${AWS::Region}.amazonaws.com" }
+              Bool: { "kms:GrantIsForAWSResource": "true" }
+          - Sid: UseKeysThroughEc2
+            Effect: Allow
+            Action: [kms:Decrypt, kms:DescribeKey, kms:GenerateDataKeyWithoutPlaintext, kms:ReEncryptFrom, kms:ReEncryptTo]
+            Resource: "*"
+            Condition: { StringEquals: { "kms:ViaService": !Sub "ec2.${AWS::Region}.amazonaws.com" } }
+          # An AWS access key found on a disk: whose it is and what it may do (read only), so
+          # Guardara AI can show the path from the leaked key.
+          - Sid: LeakedKeyOwners
+            Effect: Allow
+            Action:
+              - iam:GetAccessKeyLastUsed
+              - iam:ListAccessKeys
+              - iam:ListAttachedUserPolicies
+              - iam:ListUserPolicies
+              - iam:GetUserPolicy
+              - iam:ListGroupsForUser
+              - iam:ListAttachedGroupPolicies
+              - iam:ListGroupPolicies
+              - iam:GetGroupPolicy
+            Resource: "*"
+
+  # The instance's settings and first-boot setup. They sit in the launch template, so deploying
+  # with a new registration code (Replace it in Guardara AI) replaces the instance.
+  LaunchTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateData:
+        MetadataOptions: { HttpEndpoint: enabled, HttpTokens: required, HttpPutResponseHopLimit: 1 }
+        BlockDeviceMappings:
+          - DeviceName: /dev/xvda
+            Ebs: { VolumeSize: 30, VolumeType: gp3, Encrypted: true, DeleteOnTermination: true }
+        UserData:
+          Fn::Base64:
+            Fn::Join:
+              - ""
+              - - "#!/bin/bash\n"
+                - "GUARDARA_CLOUD=aws\n"
+                - "GUARDARA_URL='"
+                - !Ref GuardaraUrl
+                - "'\n"
+                - "GUARDARA_REGISTRATION_CODE='"
+                - !Ref RegistrationCode
+                - "'\n"
+                - |
+                  #@include scanner/setup.sh
+  Scanner:
+    Type: AWS::EC2::Instance
+    # The route lets it reach Guardara AI at first boot.
+    DependsOn: [DefaultRoute, SubnetRoutes]
+    Properties:
+      ImageId: "{{resolve:ssm:/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64}}"
+      InstanceType: !Ref InstanceType
+      IamInstanceProfile: !Ref InstanceProfile
+      LaunchTemplate:
+        LaunchTemplateId: !Ref LaunchTemplate
+        Version: !GetAtt LaunchTemplate.LatestVersionNumber
+      NetworkInterfaces:
+        - DeviceIndex: "0"
+          SubnetId: !Ref Subnet
+          GroupSet: [!Ref SecurityGroup]
+          AssociatePublicIpAddress: true
+      Tags:
+        - { Key: Name, Value: guardara-scanner-vm }
+        - { Key: CreatedBy, Value: guardara-scanner-vm }
+
+Outputs:
+  InstanceId:
+    Description: The scanner VM. Its setup log is /var/log/cloud-init-output.log; its service is guardara-scanner.
+    Value: !Ref Scanner
+  Region:
+    Description: The region whose instance disks it scans
+    Value: !Ref AWS::Region

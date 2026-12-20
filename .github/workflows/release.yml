@@ -1,0 +1,39 @@
+name: Release
+
+# Tag a version (git tag v1.2.3 && git push origin v1.2.3) to publish the templates. Guardara AI's
+# commands download them from the latest release:
+#   https://github.com/lujiaweigood/guardara-scanner-vm/releases/latest/download/<asset>
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Publish the templates
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check
+        run: |
+          python3 tools/render.py --check
+          tests/setup_test.sh
+          python3 tests/check_templates.py
+
+      - name: Package
+        run: |
+          mkdir out
+          cp dist/aws-scanner-vm.yaml dist/azure-scanner-vm.json out/
+          tar -czf out/gcp-scanner-vm.tar.gz --owner=0 --group=0 --numeric-owner -C dist guardara-scanner-vm-gcp
+          (cd out && sha256sum aws-scanner-vm.yaml azure-scanner-vm.json gcp-scanner-vm.tar.gz >SHA256SUMS)
+          cat out/SHA256SUMS
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" out/* --verify-tag --title "$GITHUB_REF_NAME" \
+            --notes "Scanner VM templates for AWS (aws-scanner-vm.yaml), Azure (azure-scanner-vm.json) and Google Cloud (gcp-scanner-vm.tar.gz). See the README for what they make and how to remove them."
