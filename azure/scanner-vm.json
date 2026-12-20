@@ -1,0 +1,364 @@
+{
+  "$schema": "https://schema.management.azure.com/schemas/2018-05-01/subscriptionDeploymentTemplate.json#",
+  "contentVersion": "1.0.0.0",
+  "metadata": {
+    "description": "Guardara scanner VM (github.com/lujiaweigood/guardara-scanner-vm): Guardara's disk scanner on one VM in this subscription, in a resource group of its own. It snapshots this region's VM disks, reads them there with its managed identity, and sends Guardara AI the results only. Deploy with: az deployment sub create --location <region> --template-file azure-scanner-vm.json --parameters registrationCode=<code from Guardara AI>"
+  },
+  "parameters": {
+    "registrationCode": {
+      "type": "securestring",
+      "minLength": 36,
+      "maxLength": 36,
+      "metadata": { "description": "The one-time registration code from Guardara AI (account page, Scans, Scanner VM), starting with gsr_. The VM trades it for its own token; deploying again with a new code registers it again." }
+    },
+    "guardaraUrl": {
+      "type": "string",
+      "defaultValue": "https://www.guardara.ai",
+      "metadata": { "description": "Guardara AI's address" }
+    },
+    "location": {
+      "type": "string",
+      "defaultValue": "[deployment().location]",
+      "metadata": { "description": "The region whose VM disks it scans (the deployment's location by default)" }
+    },
+    "resourceGroupName": {
+      "type": "string",
+      "defaultValue": "guardara-scanner-vm",
+      "metadata": { "description": "The scanner's own resource group. Its temporary snapshots and disks go here too, so keep nothing else in it." }
+    },
+    "vmSize": {
+      "type": "string",
+      "defaultValue": "Standard_B2s",
+      "allowedValues": ["Standard_B2s", "Standard_B2ms", "Standard_D2s_v5", "Standard_D4s_v5"],
+      "metadata": { "description": "The scanner VM's size. Azure bills it to this subscription." }
+    },
+    "adminPassword": {
+      "type": "securestring",
+      "defaultValue": "[concat('Gs1!', newGuid())]",
+      "metadata": { "description": "Random by default and kept nowhere: the VM allows no inbound connections. Reset it with the VMAccess extension if you ever need the serial console." }
+    },
+    "setupRun": {
+      "type": "string",
+      "defaultValue": "[newGuid()]",
+      "metadata": { "description": "New on every deployment, so setup runs again each time (with a new registration code it registers again; with the same one it keeps its token). Leave the default." }
+    }
+  },
+  "variables": {
+    "setupScript": "#@include scanner/setup.sh",
+    "readerRoleId": "[guid(subscription().id, 'guardara-scanner-vm-disk-reader')]",
+    "operatorRoleId": "[guid(subscription().id, 'guardara-scanner-vm-disk-operator')]"
+  },
+  "resources": [
+    {
+      "type": "Microsoft.Resources/resourceGroups",
+      "apiVersion": "2022-09-01",
+      "name": "[parameters('resourceGroupName')]",
+      "location": "[parameters('location')]",
+      "tags": { "created-by": "guardara-scanner-vm" }
+    },
+    {
+      "type": "Microsoft.Authorization/roleDefinitions",
+      "apiVersion": "2022-04-01",
+      "name": "[variables('readerRoleId')]",
+      "properties": {
+        "roleName": "[concat('Guardara Scanner VM Disk Reader (', subscription().subscriptionId, ')')]",
+        "description": "Lets the Guardara scanner VM list this subscription's VMs and read their disks, so it can snapshot them (github.com/lujiaweigood/guardara-scanner-vm).",
+        "type": "customRole",
+        "permissions": [
+          {
+            "actions": ["Microsoft.Compute/virtualMachines/read", "Microsoft.Compute/disks/read"],
+            "notActions": []
+          }
+        ],
+        "assignableScopes": ["[subscription().id]"]
+      }
+    },
+    {
+      "type": "Microsoft.Authorization/roleDefinitions",
+      "apiVersion": "2022-04-01",
+      "name": "[variables('operatorRoleId')]",
+      "properties": {
+        "roleName": "[concat('Guardara Scanner VM Disk Operator (', subscription().subscriptionId, ')')]",
+        "description": "Lets the Guardara scanner VM make, attach and delete its temporary snapshots and disks. Assigned on the scanner's own resource group only (github.com/lujiaweigood/guardara-scanner-vm).",
+        "type": "customRole",
+        "permissions": [
+          {
+            "actions": [
+              "Microsoft.Compute/snapshots/read",
+              "Microsoft.Compute/snapshots/write",
+              "Microsoft.Compute/snapshots/delete",
+              "Microsoft.Compute/disks/read",
+              "Microsoft.Compute/disks/write",
+              "Microsoft.Compute/disks/delete",
+              "Microsoft.Compute/virtualMachines/read",
+              "Microsoft.Compute/virtualMachines/write"
+            ],
+            "notActions": []
+          }
+        ],
+        "assignableScopes": ["[subscription().id]"]
+      }
+    },
+    {
+      "type": "Microsoft.Resources/deployments",
+      "apiVersion": "2022-09-01",
+      "name": "guardara-scanner-vm",
+      "resourceGroup": "[parameters('resourceGroupName')]",
+      "dependsOn": [
+        "[subscriptionResourceId('Microsoft.Resources/resourceGroups', parameters('resourceGroupName'))]",
+        "[subscriptionResourceId('Microsoft.Authorization/roleDefinitions', variables('operatorRoleId'))]"
+      ],
+      "properties": {
+        "mode": "Incremental",
+        "expressionEvaluationOptions": { "scope": "inner" },
+        "parameters": {
+          "location": { "value": "[parameters('location')]" },
+          "vmSize": { "value": "[parameters('vmSize')]" },
+          "adminPassword": { "value": "[parameters('adminPassword')]" },
+          "guardaraUrl": { "value": "[parameters('guardaraUrl')]" },
+          "registrationCode": { "value": "[parameters('registrationCode')]" },
+          "setupScript": { "value": "[variables('setupScript')]" },
+          "setupRun": { "value": "[parameters('setupRun')]" },
+          "operatorRoleDefinitionId": { "value": "[subscriptionResourceId('Microsoft.Authorization/roleDefinitions', variables('operatorRoleId'))]" }
+        },
+        "template": {
+          "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentTemplate.json#",
+          "contentVersion": "1.0.0.0",
+          "parameters": {
+            "location": { "type": "string" },
+            "vmSize": { "type": "string" },
+            "adminPassword": { "type": "securestring" },
+            "guardaraUrl": { "type": "string" },
+            "registrationCode": { "type": "securestring" },
+            "setupScript": { "type": "string" },
+            "setupRun": { "type": "string" },
+            "operatorRoleDefinitionId": { "type": "string" }
+          },
+          "variables": {
+            "name": "guardara-scanner-vm",
+            "tags": { "created-by": "guardara-scanner-vm" }
+          },
+          "resources": [
+            {
+              "type": "Microsoft.Network/networkSecurityGroups",
+              "apiVersion": "2023-09-01",
+              "name": "[variables('name')]",
+              "location": "[parameters('location')]",
+              "tags": "[variables('tags')]",
+              "properties": {
+                "securityRules": [
+                  {
+                    "name": "AllowWebOutbound",
+                    "properties": {
+                      "description": "HTTPS to Guardara AI and Azure; HTTP for Ubuntu's package updates",
+                      "direction": "Outbound",
+                      "access": "Allow",
+                      "priority": 100,
+                      "protocol": "Tcp",
+                      "sourceAddressPrefix": "*",
+                      "sourcePortRange": "*",
+                      "destinationAddressPrefix": "Internet",
+                      "destinationPortRanges": ["443", "80"]
+                    }
+                  },
+                  {
+                    "name": "DenyOtherInternetOutbound",
+                    "properties": {
+                      "direction": "Outbound",
+                      "access": "Deny",
+                      "priority": 4000,
+                      "protocol": "*",
+                      "sourceAddressPrefix": "*",
+                      "sourcePortRange": "*",
+                      "destinationAddressPrefix": "Internet",
+                      "destinationPortRange": "*"
+                    }
+                  },
+                  {
+                    "name": "DenyAllInbound",
+                    "properties": {
+                      "description": "No inbound connections at all",
+                      "direction": "Inbound",
+                      "access": "Deny",
+                      "priority": 4000,
+                      "protocol": "*",
+                      "sourceAddressPrefix": "*",
+                      "sourcePortRange": "*",
+                      "destinationAddressPrefix": "*",
+                      "destinationPortRange": "*"
+                    }
+                  }
+                ]
+              }
+            },
+            {
+              "type": "Microsoft.Network/virtualNetworks",
+              "apiVersion": "2023-09-01",
+              "name": "[variables('name')]",
+              "location": "[parameters('location')]",
+              "tags": "[variables('tags')]",
+              "dependsOn": ["[resourceId('Microsoft.Network/networkSecurityGroups', variables('name'))]"],
+              "properties": {
+                "addressSpace": { "addressPrefixes": ["10.248.0.0/24"] },
+                "subnets": [
+                  {
+                    "name": "scanner",
+                    "properties": {
+                      "addressPrefix": "10.248.0.0/26",
+                      "networkSecurityGroup": { "id": "[resourceId('Microsoft.Network/networkSecurityGroups', variables('name'))]" }
+                    }
+                  }
+                ]
+              }
+            },
+            {
+              "type": "Microsoft.Network/publicIPAddresses",
+              "apiVersion": "2023-09-01",
+              "name": "[variables('name')]",
+              "location": "[parameters('location')]",
+              "tags": "[variables('tags')]",
+              "sku": { "name": "Standard" },
+              "properties": { "publicIPAllocationMethod": "Static" }
+            },
+            {
+              "type": "Microsoft.Network/networkInterfaces",
+              "apiVersion": "2023-09-01",
+              "name": "[variables('name')]",
+              "location": "[parameters('location')]",
+              "tags": "[variables('tags')]",
+              "dependsOn": [
+                "[resourceId('Microsoft.Network/virtualNetworks', variables('name'))]",
+                "[resourceId('Microsoft.Network/publicIPAddresses', variables('name'))]"
+              ],
+              "properties": {
+                "ipConfigurations": [
+                  {
+                    "name": "primary",
+                    "properties": {
+                      "subnet": { "id": "[resourceId('Microsoft.Network/virtualNetworks/subnets', variables('name'), 'scanner')]" },
+                      "privateIPAllocationMethod": "Dynamic",
+                      "publicIPAddress": { "id": "[resourceId('Microsoft.Network/publicIPAddresses', variables('name'))]" }
+                    }
+                  }
+                ]
+              }
+            },
+            {
+              "type": "Microsoft.Compute/virtualMachines",
+              "apiVersion": "2023-09-01",
+              "name": "[variables('name')]",
+              "location": "[parameters('location')]",
+              "tags": "[variables('tags')]",
+              "identity": { "type": "SystemAssigned" },
+              "dependsOn": ["[resourceId('Microsoft.Network/networkInterfaces', variables('name'))]"],
+              "properties": {
+                "hardwareProfile": { "vmSize": "[parameters('vmSize')]" },
+                "storageProfile": {
+                  "imageReference": { "publisher": "Canonical", "offer": "ubuntu-24_04-lts", "sku": "server", "version": "latest" },
+                  "osDisk": {
+                    "name": "[concat(variables('name'), '-os')]",
+                    "createOption": "FromImage",
+                    "diskSizeGB": 30,
+                    "deleteOption": "Delete",
+                    "managedDisk": { "storageAccountType": "StandardSSD_LRS" }
+                  }
+                },
+                "osProfile": {
+                  "computerName": "[variables('name')]",
+                  "adminUsername": "guardara",
+                  "adminPassword": "[parameters('adminPassword')]",
+                  "linuxConfiguration": { "disablePasswordAuthentication": false, "provisionVMAgent": true }
+                },
+                "networkProfile": {
+                  "networkInterfaces": [
+                    { "id": "[resourceId('Microsoft.Network/networkInterfaces', variables('name'))]", "properties": { "deleteOption": "Delete" } }
+                  ]
+                },
+                "diagnosticsProfile": { "bootDiagnostics": { "enabled": true } }
+              }
+            },
+            {
+              "type": "Microsoft.Authorization/roleAssignments",
+              "apiVersion": "2022-04-01",
+              "name": "[guid(resourceGroup().id, parameters('operatorRoleDefinitionId'), resourceId('Microsoft.Compute/virtualMachines', variables('name')))]",
+              "dependsOn": ["[resourceId('Microsoft.Compute/virtualMachines', variables('name'))]"],
+              "properties": {
+                "roleDefinitionId": "[parameters('operatorRoleDefinitionId')]",
+                "principalId": "[reference(resourceId('Microsoft.Compute/virtualMachines', variables('name')), '2023-09-01', 'full').identity.principalId]",
+                "principalType": "ServicePrincipal",
+                "description": "The Guardara scanner VM's temporary snapshots and disks, in its own resource group"
+              }
+            },
+            {
+              "type": "Microsoft.Compute/virtualMachines/extensions",
+              "apiVersion": "2023-09-01",
+              "name": "[concat(variables('name'), '/guardara-setup')]",
+              "location": "[parameters('location')]",
+              "tags": "[variables('tags')]",
+              "dependsOn": ["[resourceId('Microsoft.Compute/virtualMachines', variables('name'))]"],
+              "properties": {
+                "publisher": "Microsoft.Azure.Extensions",
+                "type": "CustomScript",
+                "typeHandlerVersion": "2.1",
+                "autoUpgradeMinorVersion": true,
+                "forceUpdateTag": "[parameters('setupRun')]",
+                "protectedSettings": {
+                  "script": "[base64(concat('#!/bin/bash\nGUARDARA_CLOUD=azure\nGUARDARA_URL=''', replace(parameters('guardaraUrl'), '''', ''), '''\nGUARDARA_REGISTRATION_CODE=''', replace(parameters('registrationCode'), '''', ''), '''\n', parameters('setupScript')))]"
+                }
+              }
+            }
+          ],
+          "outputs": {
+            "principalId": {
+              "type": "string",
+              "value": "[reference(resourceId('Microsoft.Compute/virtualMachines', variables('name')), '2023-09-01', 'full').identity.principalId]"
+            }
+          }
+        }
+      }
+    },
+    {
+      "type": "Microsoft.Resources/deployments",
+      "apiVersion": "2022-09-01",
+      "name": "guardara-scanner-vm-reader",
+      "location": "[parameters('location')]",
+      "dependsOn": [
+        "[resourceId(parameters('resourceGroupName'), 'Microsoft.Resources/deployments', 'guardara-scanner-vm')]",
+        "[subscriptionResourceId('Microsoft.Authorization/roleDefinitions', variables('readerRoleId'))]"
+      ],
+      "properties": {
+        "mode": "Incremental",
+        "expressionEvaluationOptions": { "scope": "inner" },
+        "parameters": {
+          "principalId": { "value": "[reference(resourceId(parameters('resourceGroupName'), 'Microsoft.Resources/deployments', 'guardara-scanner-vm'), '2022-09-01').outputs.principalId.value]" },
+          "readerRoleDefinitionId": { "value": "[subscriptionResourceId('Microsoft.Authorization/roleDefinitions', variables('readerRoleId'))]" }
+        },
+        "template": {
+          "$schema": "https://schema.management.azure.com/schemas/2018-05-01/subscriptionDeploymentTemplate.json#",
+          "contentVersion": "1.0.0.0",
+          "parameters": {
+            "principalId": { "type": "string" },
+            "readerRoleDefinitionId": { "type": "string" }
+          },
+          "resources": [
+            {
+              "type": "Microsoft.Authorization/roleAssignments",
+              "apiVersion": "2022-04-01",
+              "name": "[guid(subscription().id, parameters('readerRoleDefinitionId'), parameters('principalId'))]",
+              "properties": {
+                "roleDefinitionId": "[parameters('readerRoleDefinitionId')]",
+                "principalId": "[parameters('principalId')]",
+                "principalType": "ServicePrincipal",
+                "description": "The Guardara scanner VM lists this subscription's VMs and reads their disks"
+              }
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "outputs": {
+    "resourceGroup": { "type": "string", "value": "[parameters('resourceGroupName')]" },
+    "vmName": { "type": "string", "value": "guardara-scanner-vm" }
+  }
+}
