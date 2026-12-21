@@ -291,6 +291,7 @@ fi
     echo "HOSTED_SCAN_UNTIL_IDLE_SECONDS=180"
     echo "HOSTED_SCAN_RUN_LIMIT_SECONDS=7200"
     echo "GUARDARA_INSTANCE=$instance"
+    echo "GUARDARA_SCAN_DEPLOYMENT=$group"
   fi
 } >"$ETC/scanner.env"
 chmod 0644 "$ETC/scanner.env"
@@ -318,11 +319,11 @@ status=0
 exec "$R/usr/local/lib/guardara/sleep.sh" sleep
 EOF
 
-# Ends this on-demand instance through its Auto Scaling group. sleep: Guardara AI let it sleep, so
-# the group goes down to none. limit (a timer, 3 hours 15 minutes after boot): it stops the scanner
-# first (which hands back its job and deletes what its scan made), and the group starts a fresh
-# instance in its place. After sleep it waits for the instance to shut down, so the service doesn't
-# start the scanner again before then.
+# Ends this on-demand instance through its Auto Scaling group, which goes down to none. sleep:
+# Guardara AI let it sleep. limit (a timer, 3 hours 15 minutes after boot): it stops the scanner
+# first (which hands back its job and deletes what its scan made); Guardara AI starts a fresh
+# instance for what still waits. After sleep it waits for the instance to shut down, so the service
+# doesn't start the scanner again before then.
 cat >"$LIB/sleep.sh" <<'EOF'
 #!/bin/sh
 set -eu
@@ -330,14 +331,13 @@ R="${GUARDARA_ROOT:-}"
 # shellcheck source=/dev/null
 . "$R/etc/guardara/scanner.env"
 case "${1:-}" in
-  sleep) how=--should-decrement-desired-capacity ;;
-  limit) how=--no-should-decrement-desired-capacity
-    systemctl stop guardara-scanner.service ;;
+  sleep) ;;
+  limit) systemctl stop guardara-scanner.service ;;
   *) echo "usage: sleep.sh sleep|limit" >&2; exit 2 ;;
 esac
 echo "guardara-scanner: ending instance $GUARDARA_INSTANCE ($1)"
 if ! aws autoscaling terminate-instance-in-auto-scaling-group --region "$AWS_REGION" \
-  --instance-id "$GUARDARA_INSTANCE" "$how" >/dev/null; then
+  --instance-id "$GUARDARA_INSTANCE" --should-decrement-desired-capacity >/dev/null; then
   [ "$1" = sleep ] || systemctl start guardara-scanner.service
   exit 1
 fi

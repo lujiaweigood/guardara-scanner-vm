@@ -668,6 +668,7 @@ Resources:
                       echo "HOSTED_SCAN_UNTIL_IDLE_SECONDS=180"
                       echo "HOSTED_SCAN_RUN_LIMIT_SECONDS=7200"
                       echo "GUARDARA_INSTANCE=$instance"
+                      echo "GUARDARA_SCAN_DEPLOYMENT=$group"
                     fi
                   } >"$ETC/scanner.env"
                   chmod 0644 "$ETC/scanner.env"
@@ -697,14 +698,13 @@ Resources:
                   # shellcheck source=/dev/null
                   . "$R/etc/guardara/scanner.env"
                   case "${1:-}" in
-                    sleep) how=--should-decrement-desired-capacity ;;
-                    limit) how=--no-should-decrement-desired-capacity
-                      systemctl stop guardara-scanner.service ;;
+                    sleep) ;;
+                    limit) systemctl stop guardara-scanner.service ;;
                     *) echo "usage: sleep.sh sleep|limit" >&2; exit 2 ;;
                   esac
                   echo "guardara-scanner: ending instance $GUARDARA_INSTANCE ($1)"
                   if ! aws autoscaling terminate-instance-in-auto-scaling-group --region "$AWS_REGION" \
-                    --instance-id "$GUARDARA_INSTANCE" "$how" >/dev/null; then
+                    --instance-id "$GUARDARA_INSTANCE" --should-decrement-desired-capacity >/dev/null; then
                     [ "$1" = sleep ] || systemctl start guardara-scanner.service
                     exit 1
                   fi

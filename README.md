@@ -104,14 +104,21 @@ you named it otherwise; the page's command adds it), the VM runs only while it h
   (`terminate-instance-in-auto-scaling-group --should-decrement-desired-capacity`, its own group
   only). Its instance and disk are deleted.
 - **Time limits.** Two hours after it starts it takes no new scan, finishes the one it has and
-  stops; Guardara AI starts a fresh instance for anything still queued. At 3 hours 15 minutes a
-  timer (`guardara-scanner-limit.timer`) stops the scanner, which hands back its scan and deletes
-  what the scan made, and ends the instance for a fresh one. Guardara AI itself stops a VM that has
-  run 3 hours 30 minutes.
-- **If something goes wrong.** Guardara AI starts the VM again if it hasn't said it is running
-  10 minutes after a start, and shows on the account's page why it could not start it (the role
-  can't be assumed, or may not start the VM). A scan cut short leaves no snapshots or volumes for
-  long: the next instance deletes what an ended instance left after 2 hours.
+  stops; Guardara AI starts a fresh instance for anything still queued. If it can't reach Guardara
+  AI then, it takes no new scan and keeps asking. At 3 hours 15 minutes a timer
+  (`guardara-scanner-limit.timer`) stops the scanner, which hands back its scan and deletes what
+  the scan made, then ends the instance and lowers its group to none. Guardara AI itself sets the
+  group to none once the VM's instance has run 3 hours 30 minutes, even if the instance failed to
+  end itself.
+- **If something goes wrong.** Guardara AI sets the group to one instance again every 5 minutes
+  until the VM says it is running. If it hasn't after 30 minutes (an instance that can't launch, or
+  can't reach Guardara AI), Guardara AI sets the group back to none and tries again later. After
+  each failure in a row it waits longer: 5 minutes, then 10, 20 and so on, up to 4 hours. The
+  account's page shows why it could not start the VM (the role can't be assumed, or may not start
+  it), without the role's ARN, account IDs or the External ID. A scan cut short leaves no snapshots
+  or volumes for long: what the scans make is tagged with the VM's Auto Scaling group
+  (`guardara-scan-deployment`), and the next instance deletes what an ended instance of the same
+  group left, after 2 hours. It never touches an attached volume, or another group's.
 
 Each start is a new instance: it takes the token its stack keeps, installs the latest Guardara
 Sensor and the advisories, and is scanning within a few minutes.

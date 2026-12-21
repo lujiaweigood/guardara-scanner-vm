@@ -464,6 +464,8 @@ check 'body_is "$(ls "$T"/fake/body.*)" "{\"onDemand\": true, \"group\": \"$GROU
 check 'has "$T/root/etc/guardara/scanner.env" "^HOSTED_SCAN_UNTIL_IDLE_SECONDS=180$"'
 check 'has "$T/root/etc/guardara/scanner.env" "^HOSTED_SCAN_RUN_LIMIT_SECONDS=7200$"'
 check 'has "$T/root/etc/guardara/scanner.env" "^GUARDARA_INSTANCE=i-0abc$"'
+# What its scans make is tagged with its group, whose instances sweep what an ended one left.
+check 'has "$T/root/etc/guardara/scanner.env" "^GUARDARA_SCAN_DEPLOYMENT=$GROUP$"'
 check 'has "$T/fake/systemctl.log" "start guardara-scanner-limit.timer"'
 check 'has "$T/root/etc/systemd/system/guardara-scanner-limit.timer" "OnBootSec=3h15min"'
 check 'has "$T/root/etc/systemd/system/guardara-scanner-limit.service" "ExecStart=/usr/local/lib/guardara/sleep.sh limit"'
@@ -513,13 +515,14 @@ touch "$T/fake/terminate-fail"
 service 300
 check '[ $rc -ne 0 ] && has "$T/out" "AccessDenied"'
 check '! has "$T/fake/systemctl.log" "start guardara-scanner.service"'
-name="on demand: at 3 hours 15 minutes it stops the scanner and ends its instance for a fresh one"
+name="on demand: at 3 hours 15 minutes it stops the scanner, ends its instance and lowers its group"
 rm -f "$T/fake/terminate-fail"
 : >"$T/fake/aws.log"
 service 11700 limit
 check '[ $rc -eq 0 ]'
 check 'has "$T/fake/systemctl.log" "stop guardara-scanner.service"'
-check 'has "$T/fake/aws.log" "autoscaling terminate-instance-in-auto-scaling-group us-west-2 i-0abc --no-should-decrement-desired-capacity"'
+check 'has "$T/fake/aws.log" "autoscaling terminate-instance-in-auto-scaling-group us-west-2 i-0abc --should-decrement-desired-capacity"'
+check 'has "$T/out" "ending instance i-0abc (limit)"'
 name="on demand: at its limit, an instance it can't end starts its scanner again"
 touch "$T/fake/terminate-fail"
 service 11700 limit
