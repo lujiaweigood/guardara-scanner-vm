@@ -78,7 +78,8 @@ echo "$*" >>"$FAKE_DIR/systemctl.log"
 FAKE
   cat >"$T/bin/aws" <<'FAKE'
 #!/bin/bash
-# Fake AWS CLI: the stack's token secret, kept in $FAKE_DIR/secret. $FAKE_DIR/aws-fail makes every call fail.
+# Fake AWS CLI: the stack's token secret, kept in $FAKE_DIR/secret; the instance's Auto Scaling
+# group, in $FAKE_DIR/group; ending the instance. $FAKE_DIR/aws-fail makes every call fail.
 F="$FAKE_DIR"
 printf '%s\n' "$*" >>"$F/argv.log"
 if [ -f "$F/aws-fail" ]; then
@@ -87,18 +88,19 @@ if [ -f "$F/aws-fail" ]; then
 fi
 op="$1 $2"
 shift 2
-id="" value="" region="" query="" output=""
+id="" value="" region="" query="" output="" decrement=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --region) region="$2"; shift 2 ;;
-    --secret-id) id="$2"; shift 2 ;;
+    --secret-id | --instance-ids | --instance-id) id="$2"; shift 2 ;;
+    --should-decrement-desired-capacity | --no-should-decrement-desired-capacity) decrement="$1"; shift ;;
     --secret-string) value="$2"; shift 2 ;;
     --query) query="$2"; shift 2 ;;
     --output) output="$2"; shift 2 ;;
     *) echo "fake aws: unexpected $1" >&2; exit 2 ;;
   esac
 done
-echo "$op $region $id" >>"$F/aws.log"
+echo "$op $region $id${decrement:+ $decrement}" >>"$F/aws.log"
 case "$op" in
   "secretsmanager get-secret-value")
     [ "$query $output" = "SecretString text" ] || { echo "fake aws: query the SecretString as text" >&2; exit 2; }
@@ -110,6 +112,13 @@ case "$op" in
       *) echo "fake aws: the value must come from a file" >&2; exit 2 ;;
     esac
     echo '{"Name": "TokenSecret-test"}' ;;
+  "ec2 describe-instances")
+    [ "$query" = "Reservations[0].Instances[0].Tags[?Key=='aws:autoscaling:groupName'].Value | [0]" ] && [ "$output" = text ] ||
+      { echo "fake aws: query the group tag as text" >&2; exit 2; }
+    cat "$F/group" 2>/dev/null || echo None ;;
+  "autoscaling terminate-instance-in-auto-scaling-group")
+    [ ! -f "$F/terminate-fail" ] || { echo "An error occurred (AccessDenied): not allowed for the test" >&2; exit 254; }
+    echo '{"Activity": {}}' ;;
   *) echo "fake aws: unexpected $op" >&2; exit 2 ;;
 esac
 FAKE
@@ -140,7 +149,7 @@ run_setup() { # cloud code [url]
   env -i PATH="$T/bin:$PATH" HOME="$T" FAKE_DIR="$T/fake" GUARDARA_ROOT="$T/root" GUARDARA_RETRY_SECONDS=0 \
     GUARDARA_CLOUD="$1" GUARDARA_REGISTRATION_CODE="$2" GUARDARA_URL="${3:-https://guardara.example}" \
     GUARDARA_SCAN_DATA="${SCAN_DATA:-}" GUARDARA_SCAN_IMAGES="${SCAN_IMAGES:-}" \
-    GUARDARA_TOKEN_SECRET="${TOKEN_SECRET:-}" \
+    GUARDARA_TOKEN_SECRET="${TOKEN_SECRET:-}" GUARDARA_ON_DEMAND="${ON_DEMAND:-}" \
     bash "$SETUP" >"$T/out" 2>&1
   rc=$?
 }
@@ -164,6 +173,9 @@ for cloud in aws azure gcp; do
   check 'has "$T/out" "set up: the guardara-scanner service"'
   check '[ "$(cat "$T/root/etc/guardara/scanner-token")" = "$TOKEN" ]'
   check '[ "$(mode "$T/root/etc/guardara/scanner-token")" = 600 ]'
+  check 'bodies | python3 -c "import json,sys; b=json.load(sys.stdin); assert \"onDemand\" not in b and \"group\" not in b, b"' # says nothing of on demand
+  check '! has "$T/fake/systemctl.log" limit && ! has "$T/root/etc/guardara/scanner.env" HOSTED_SCAN_UNTIL_IDLE'
+  check 'has "$T/out" "; it keeps running"'
   check '! has "$T/fake/argv.log" "$CODE"'          # the code is never on a command line
   check '! has "$T/fake/argv.log" "$TOKEN"'         # nor the token
   check '! has "$T/out" "$CODE" && ! has "$T/out" "$TOKEN"'
@@ -236,7 +248,7 @@ check 'has "$T/fake/run.log" "hosted-scan token=$TOKEN"'
 check 'has "$T/root/etc/systemd/system/guardara-scanner.service" "ExecStart=/usr/local/lib/guardara/run.sh"'
 if command -v shellcheck >/dev/null; then
   name="the generated scripts pass shellcheck"
-  shellcheck -s sh "$T/root/usr/local/lib/guardara/run.sh" "$T/root/usr/local/lib/guardara/update.sh" >"$T/out" 2>&1
+  shellcheck -s sh "$T/root/usr/local/lib/guardara/run.sh" "$T/root/usr/local/lib/guardara/update.sh" "$T/root/usr/local/lib/guardara/sleep.sh" >"$T/out" 2>&1
   rc=$?
   check '[ $rc -eq 0 ]'
 else
@@ -432,6 +444,135 @@ for bad in "gcp|$SECRET_ARN|AWS only" "aws|arn:aws:ssm:us-west-2:111122223333:pa
   world
   IFS='|' read -r c s why <<<"$bad"
   TOKEN_SECRET="$s" run_setup "$c" "$CODE"
+  check '[ $rc -ne 0 ] && has "$T/out" "$why"'
+  check '[ -z "$(bodies)" ]'
+  rm -rf "$T"
+done
+
+# On demand (AWS, the template's GuardaraRoleName): the VM tells Guardara AI its Auto Scaling group,
+# asks to sleep when idle and ends its own instance when Guardara AI lets it.
+GROUP=guardara-scanner-vm-ScannerGroup-AbC123dEf456
+body_is() { python3 -c "import json,sys; b=json.load(open(sys.argv[1])); assert all(b.get(k) == v for k, v in json.loads(sys.argv[2]).items()) and set(b) >= set(json.loads(sys.argv[2])), b" "$1" "$2"; }
+
+name="on demand: tells Guardara AI its group and sets the scanner to sleep when idle"
+world
+echo "$GROUP" >"$T/fake/group"
+ON_DEMAND=true run_setup aws "$CODE"
+check '[ $rc -eq 0 ]'
+check 'has "$T/fake/aws.log" "ec2 describe-instances us-west-2 i-0abc"'
+check 'body_is "$(ls "$T"/fake/body.*)" "{\"onDemand\": true, \"group\": \"$GROUP\", \"instance\": \"i-0abc\"}"'
+check 'has "$T/root/etc/guardara/scanner.env" "^HOSTED_SCAN_UNTIL_IDLE_SECONDS=180$"'
+check 'has "$T/root/etc/guardara/scanner.env" "^HOSTED_SCAN_RUN_LIMIT_SECONDS=7200$"'
+check 'has "$T/root/etc/guardara/scanner.env" "^GUARDARA_INSTANCE=i-0abc$"'
+# What its scans make is tagged with its group, whose instances sweep what an ended one left.
+check 'has "$T/root/etc/guardara/scanner.env" "^GUARDARA_SCAN_DEPLOYMENT=$GROUP$"'
+check 'has "$T/fake/systemctl.log" "start guardara-scanner-limit.timer"'
+check 'has "$T/root/etc/systemd/system/guardara-scanner-limit.timer" "OnBootSec=3h15min"'
+check 'has "$T/root/etc/systemd/system/guardara-scanner-limit.service" "ExecStart=/usr/local/lib/guardara/sleep.sh limit"'
+check 'has "$T/root/etc/systemd/system/guardara-scanner.service" "TimeoutStopSec=5min"'
+check 'has "$T/out" "runs on demand, in the Auto Scaling group $GROUP"'
+check 'has "$T/out" "; it runs while Guardara AI has scans for it"'
+check '! has "$T/fake/argv.log" "$CODE" && ! has "$T/fake/argv.log" "$TOKEN"'
+
+# run.sh and sleep.sh as the service runs them: the settings from scanner.env, a fake guardara-node
+# that exits with $FAKE_DIR/node-status, and the time since boot in $T/uptime.
+service() { # uptime [sleep.sh argument]
+  local script=run.sh
+  [ -z "${2:-}" ] || script=sleep.sh
+  printf '%s 99.0\n' "$1" >"$T/uptime"
+  # shellcheck source=/dev/null
+  (set -a; . "$T/root/etc/guardara/scanner.env"; set +a
+   exec env PATH="$T/bin:$PATH" FAKE_DIR="$T/fake" GUARDARA_ROOT="$T/root" GUARDARA_UPTIME="$T/uptime" GUARDARA_SLEEP_WAIT=0 \
+     "$T/root/usr/local/lib/guardara/$script" ${2:+"$2"}) >"$T/out" 2>&1
+  rc=$?
+}
+cat >"$T/root/usr/local/bin/guardara-node" <<'X'
+#!/bin/sh
+echo "$* limit=$HOSTED_SCAN_RUN_LIMIT_SECONDS idle=$HOSTED_SCAN_UNTIL_IDLE_SECONDS" >>"$FAKE_DIR/run.log"
+exit "$(cat "$FAKE_DIR/node-status" 2>/dev/null || echo 0)"
+X
+: >"$T/fake/aws.log"
+: >"$T/fake/systemctl.log"
+name="on demand: Guardara AI lets it sleep (status 3), so it ends its instance and lowers its group"
+echo 3 >"$T/fake/node-status"
+service 1000.42
+check '[ $rc -eq 0 ]'
+check 'has "$T/fake/run.log" "hosted-scan limit=6200 idle=180"' # 2 hours from boot
+check 'has "$T/fake/aws.log" "autoscaling terminate-instance-in-auto-scaling-group us-west-2 i-0abc --should-decrement-desired-capacity"'
+check 'has "$T/out" "ending instance i-0abc (sleep)"'
+name="on demand: started again late in its 2 hours, it still gets 10 minutes"
+: >"$T/fake/run.log"
+service 7100
+check 'has "$T/fake/run.log" "hosted-scan limit=600 idle=180"'
+name="on demand: any other exit is the service's to restart, with no instance ended"
+: >"$T/fake/aws.log"
+echo 1 >"$T/fake/node-status"
+service 300
+check '[ $rc -eq 1 ] && [ ! -s "$T/fake/aws.log" ]'
+name="on demand: when it can't end its instance it fails, and the service tries again"
+echo 3 >"$T/fake/node-status"
+touch "$T/fake/terminate-fail"
+service 300
+check '[ $rc -ne 0 ] && has "$T/out" "AccessDenied"'
+check '! has "$T/fake/systemctl.log" "start guardara-scanner.service"'
+name="on demand: at 3 hours 15 minutes it stops the scanner, ends its instance and lowers its group"
+rm -f "$T/fake/terminate-fail"
+: >"$T/fake/aws.log"
+service 11700 limit
+check '[ $rc -eq 0 ]'
+check 'has "$T/fake/systemctl.log" "stop guardara-scanner.service"'
+check 'has "$T/fake/aws.log" "autoscaling terminate-instance-in-auto-scaling-group us-west-2 i-0abc --should-decrement-desired-capacity"'
+check 'has "$T/out" "ending instance i-0abc (limit)"'
+name="on demand: at its limit, an instance it can't end starts its scanner again"
+touch "$T/fake/terminate-fail"
+service 11700 limit
+check '[ $rc -ne 0 ] && has "$T/fake/systemctl.log" "start guardara-scanner.service"'
+rm -rf "$T"
+
+name="on demand: an instance that replaces it tells Guardara AI its group too"
+world
+echo "$GROUP" >"$T/fake/group"
+ON_DEMAND=true TOKEN_SECRET="$SECRET_ARN" run_setup aws "$CODE"
+new_instance
+echo "guardara-scanner-vm-ScannerGroup-NeW" >"$T/fake/group"
+ON_DEMAND=true TOKEN_SECRET="$SECRET_ARN" run_setup aws "$CODE"
+check '[ $rc -eq 0 ] && [ -z "$(bodies)" ]'
+check 'body_is "$T/fake/instance-body" "{\"instance\": \"i-0abc\", \"onDemand\": true, \"group\": \"guardara-scanner-vm-ScannerGroup-NeW\"}"'
+name="kept running (the template without GuardaraRoleName): it says so, and never sleeps"
+new_instance
+: >"$T/fake/aws.log"
+: >"$T/fake/systemctl.log"
+ON_DEMAND=false TOKEN_SECRET="$SECRET_ARN" run_setup aws "$CODE"
+check '[ $rc -eq 0 ]'
+check 'body_is "$T/fake/instance-body" "{\"instance\": \"i-0abc\", \"onDemand\": false}"'
+check '! has "$T/fake/instance-body" group'
+check '! has "$T/fake/aws.log" describe-instances'
+check '! has "$T/root/etc/guardara/scanner.env" HOSTED_SCAN_UNTIL_IDLE && ! has "$T/root/etc/guardara/scanner.env" HOSTED_SCAN_RUN_LIMIT'
+check '! has "$T/fake/systemctl.log" limit'
+check 'has "$T/out" "; it keeps running"'
+rm -rf "$T"
+
+name="on demand without its group (the tag can't be read): it keeps running and says so"
+world
+touch "$T/fake/aws-fail"
+ON_DEMAND=true run_setup aws "$CODE"
+check '[ $rc -eq 0 ]'
+check '[ "$(grep -c "ec2 describe-instances" "$T/fake/argv.log")" = 6 ]'
+check 'has "$T/out" "could not find this instance.s Auto Scaling group; the VM keeps running"'
+check 'body_is "$(ls "$T"/fake/body.*)" "{\"onDemand\": false}" && ! bodies | grep -q group'
+check '! has "$T/root/etc/guardara/scanner.env" HOSTED_SCAN_UNTIL_IDLE && ! has "$T/fake/systemctl.log" limit'
+rm -rf "$T"
+name="on demand with no group tag (None): it keeps running"
+world
+ON_DEMAND=true run_setup aws "$CODE"
+check '[ $rc -eq 0 ] && has "$T/out" "keeps running instead of running on demand"'
+rm -rf "$T"
+
+name="on demand is AWS only, and true or false"
+for bad in "gcp|true|AWS only" "azure|true|AWS only" "aws|yes|must be true or false"; do
+  world
+  IFS='|' read -r c d why <<<"$bad"
+  ON_DEMAND="$d" run_setup "$c" "$CODE"
   check '[ $rc -ne 0 ] && has "$T/out" "$why"'
   check '[ -z "$(bodies)" ]'
   rm -rf "$T"

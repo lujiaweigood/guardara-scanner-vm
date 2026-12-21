@@ -6,13 +6,15 @@ Description: >-
   snapshots here with its own instance role, and sends Guardara AI the results only. Optionally it
   also samples this region's S3 buckets and scans its ECR images and Lambda packages, in place. It
   runs in a VPC of its own with no inbound access, in an Auto Scaling group of one that replaces it
-  if it fails. Register it with a one-time code from the account's page in Guardara AI.
+  if it fails. With GuardaraRoleName it runs only while it has scans to do: Guardara AI starts it
+  through that role, and it stops itself. Register it with a one-time code from the account's page
+  in Guardara AI.
 
 Metadata:
   AWS::CloudFormation::Interface:
     ParameterGroups:
       - Label: { default: Guardara AI }
-        Parameters: [RegistrationCode, GuardaraUrl]
+        Parameters: [RegistrationCode, GuardaraUrl, GuardaraRoleName]
       - Label: { default: The scanner VM }
         Parameters: [InstanceType]
       - Label: { default: "Optional scans (S3 and ECR), in place" }
@@ -34,6 +36,16 @@ Parameters:
     AllowedPattern: "^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?$"
     ConstraintDescription: an https:// address with no path
     Description: Guardara AI's address
+  GuardaraRoleName:
+    Type: String
+    Default: ""
+    AllowedPattern: "^[A-Za-z0-9+=,.@_-]{0,64}$"
+    ConstraintDescription: the name of a role in this account, or nothing
+    Description: >-
+      The role this account gave Guardara AI (GuardaraComplianceScanRole unless you named it).
+      With it, the VM runs only while it has scans to do: that role may start it (set its Auto
+      Scaling group to one instance or none, and nothing else), and the VM stops itself when it
+      has nothing left to scan. Empty: the VM keeps running.
   InstanceType:
     Type: String
     Default: t3.medium
@@ -59,6 +71,7 @@ Parameters:
 Conditions:
   DataScans: !Equals [!Ref ScanData, "true"]
   ImageScans: !Equals [!Ref ScanImages, "true"]
+  OnDemand: !Not [!Equals [!Ref GuardaraRoleName, ""]]
 
 Resources:
   # A network of its own: one public subnet, so the scanner touches none of the account's
@@ -351,6 +364,41 @@ Resources:
             Resource: "*"
             Condition: { StringEquals: { "kms:ViaService": !Sub "ecr.${AWS::Region}.amazonaws.com" } }
 
+  # On demand (GuardaraRoleName): Guardara AI starts the VM through the account's role when one of
+  # its scans is queued, and stops it if it runs too long. The role may set the size of this stack's
+  # group only (its ARN and the tag the group carries), to none or one instance (MaxSize). The name
+  # is the stack's ID, so VMs in other regions can give the same role theirs.
+  WakePolicy:
+    Type: AWS::IAM::Policy
+    Condition: OnDemand
+    Properties:
+      PolicyName: !Join ["-", [GuardaraScannerVmWake, !Select [2, !Split ["/", !Ref "AWS::StackId"]]]]
+      Roles: [!Ref GuardaraRoleName]
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: StartAndStopThisScannerVm
+            Effect: Allow
+            Action: autoscaling:SetDesiredCapacity
+            Resource: !Sub "arn:${AWS::Partition}:autoscaling:${AWS::Region}:${AWS::AccountId}:autoScalingGroup:*:autoScalingGroupName/${ScannerGroup}"
+            Condition: { StringEquals: { "aws:ResourceTag/guardara-scanner-vm": !Ref "AWS::StackName" } }
+  # On demand: when Guardara AI lets it sleep, the VM ends its own instance and lowers its group to
+  # none; at its time limit it ends its instance for a fresh one. Its own group only.
+  SleepPolicy:
+    Type: AWS::IAM::Policy
+    Condition: OnDemand
+    Properties:
+      PolicyName: GuardaraScannerVmSleep
+      Roles: [!Ref InstanceRole]
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: EndItsOwnInstance
+            Effect: Allow
+            Action: autoscaling:TerminateInstanceInAutoScalingGroup
+            Resource: !Sub "arn:${AWS::Partition}:autoscaling:${AWS::Region}:${AWS::AccountId}:autoScalingGroup:*:autoScalingGroupName/${ScannerGroup}"
+            Condition: { StringEquals: { "aws:ResourceTag/guardara-scanner-vm": !Ref "AWS::StackName" } }
+
   # The instance's settings and first-boot setup. They sit in the launch template, so deploying
   # with a new registration code (Replace it in Guardara AI) replaces the instance.
   LaunchTemplate:
@@ -387,6 +435,9 @@ Resources:
                 - "GUARDARA_TOKEN_SECRET='"
                 - !Ref TokenSecret
                 - "'\n"
+                - "GUARDARA_ON_DEMAND='"
+                - !If [OnDemand, "true", "false"]
+                - "'\n"
                 - |
                   set -euo pipefail
 
@@ -421,6 +472,8 @@ Resources:
                   if [ "$cloud" != aws ] && { [ "$scan_data" = true ] || [ "$scan_images" = true ]; }; then
                     fail "S3 and ECR scans run on AWS only"
                   fi
+                  on_demand="${GUARDARA_ON_DEMAND:-}"
+                  case "$on_demand" in "" | false) ;; true) [ "$cloud" = aws ] || fail "on-demand scanner VMs run on AWS only" ;; *) fail "GUARDARA_ON_DEMAND must be true or false" ;; esac
                   token_secret="${GUARDARA_TOKEN_SECRET:-}"
                   if [ -n "$token_secret" ]; then
                     [ "$cloud" = aws ] || fail "GUARDARA_TOKEN_SECRET is for AWS only"
@@ -477,7 +530,7 @@ Resources:
                   body = {k.lower(): os.environ[k] for k in ("CODE", "CLOUD", "ACCOUNT", "REGION")}
                   if os.environ["INSTANCE"]:
                       body["instance"] = os.environ["INSTANCE"]
-                  print(json.dumps(body))' >"$WORK/body"
+                  print(json.dumps(body))' | mode >"$WORK/body"
                     code=""
                     local attempt status
                     for attempt in $(seq 1 60); do
@@ -543,7 +596,7 @@ Resources:
                   moved() {
                     [ -n "$instance" ] || return 0
                     printf 'Authorization: Bearer %s\n' "$(cat "$TOKEN_FILE")" >"$WORK/auth"
-                    INSTANCE="$instance" python3 -c 'import json, os; print(json.dumps({"instance": os.environ["INSTANCE"]}))' >"$WORK/moved"
+                    INSTANCE="$instance" python3 -c 'import json, os; print(json.dumps({"instance": os.environ["INSTANCE"]}))' | mode >"$WORK/moved"
                     local status
                     status=$(curl -sS --max-time 30 -o /dev/null -w '%{http_code}' -X POST -H @"$WORK/auth" \
                       -H "Content-Type: application/json" --data-binary @"$WORK/moved" "$url/api/scanner/instance") || status=000
@@ -554,7 +607,38 @@ Resources:
                     esac
                   }
 
+                  scaling_group() {
+                    local attempt
+                    for attempt in 1 2 3 4 5 6; do
+                      if aws ec2 describe-instances --region "$region" --instance-ids "$instance" --output text \
+                        --query "Reservations[0].Instances[0].Tags[?Key=='aws:autoscaling:groupName'].Value | [0]" >"$WORK/group" 2>"$WORK/group.err"; then
+                        group=$(tr -d '[:space:]' <"$WORK/group")
+                        if [[ "$group" =~ ^[A-Za-z0-9._-]{1,255}$ ]] && [ "$group" != None ]; then
+                          log "runs on demand, in the Auto Scaling group $group"
+                          return 0
+                        fi
+                      fi
+                      log "finding this instance's Auto Scaling group, attempt $attempt: $(head -c 200 "$WORK/group.err" | tr '\n' ' ')"
+                      sleep "$RETRY_SECONDS"
+                    done
+                    log "could not find this instance's Auto Scaling group; the VM keeps running instead of running on demand"
+                    group="" on_demand=false
+                  }
+
+                  mode() {
+                    ON_DEMAND="$on_demand" GROUP="$group" python3 -c '
+                  import json, os, sys
+                  body = json.load(sys.stdin)
+                  if os.environ["ON_DEMAND"]:
+                      body["onDemand"] = os.environ["ON_DEMAND"] == "true"
+                  if os.environ["GROUP"]:
+                      body["group"] = os.environ["GROUP"]
+                  print(json.dumps(body))'
+                  }
+
                   metadata
+                  group=""
+                  [ "$on_demand" != true ] || scaling_group
                   code_hash=""
                   [ -z "$code" ] || code_hash=$(printf '%s' "$code" | sha256sum | cut -d' ' -f1)
                   if [ -s "$TOKEN_FILE" ] && { [ -z "$code_hash" ] || [ "$code_hash" = "$(cat "$ETC/registration-code.sha256" 2>/dev/null)" ]; }; then
@@ -580,6 +664,12 @@ Resources:
                     if [ "$scan_images" = true ]; then echo "GUARDARA_HOSTED_IMAGES=1"; else echo "GUARDARA_HOSTED_IMAGES=0"; fi
                     echo "GUARDARA_OSV_DIR=/var/lib/guardara/osv"
                     echo "HOSTED_SCAN_POLL_SECONDS=60"
+                    if [ "$on_demand" = true ]; then
+                      echo "HOSTED_SCAN_UNTIL_IDLE_SECONDS=180"
+                      echo "HOSTED_SCAN_RUN_LIMIT_SECONDS=7200"
+                      echo "GUARDARA_INSTANCE=$instance"
+                      echo "GUARDARA_SCAN_DEPLOYMENT=$group"
+                    fi
                   } >"$ETC/scanner.env"
                   chmod 0644 "$ETC/scanner.env"
 
@@ -589,7 +679,36 @@ Resources:
                   R="${GUARDARA_ROOT:-}"
                   GUARDARA_SCANNER_TOKEN=$(cat "$R/etc/guardara/scanner-token")
                   export GUARDARA_SCANNER_TOKEN
-                  exec "$R/usr/local/bin/guardara-node" hosted-scan
+                  [ -n "${HOSTED_SCAN_RUN_LIMIT_SECONDS:-}" ] || exec "$R/usr/local/bin/guardara-node" hosted-scan
+                  read -r up _ <"${GUARDARA_UPTIME:-/proc/uptime}"
+                  left=$((HOSTED_SCAN_RUN_LIMIT_SECONDS - ${up%%.*}))
+                  [ "$left" -ge 600 ] || left=600
+                  HOSTED_SCAN_RUN_LIMIT_SECONDS=$left
+                  export HOSTED_SCAN_RUN_LIMIT_SECONDS
+                  status=0
+                  "$R/usr/local/bin/guardara-node" hosted-scan || status=$?
+                  [ "$status" -eq 3 ] || exit "$status"
+                  exec "$R/usr/local/lib/guardara/sleep.sh" sleep
+                  EOF
+
+                  cat >"$LIB/sleep.sh" <<'EOF'
+                  #!/bin/sh
+                  set -eu
+                  R="${GUARDARA_ROOT:-}"
+                  # shellcheck source=/dev/null
+                  . "$R/etc/guardara/scanner.env"
+                  case "${1:-}" in
+                    sleep) ;;
+                    limit) systemctl stop guardara-scanner.service ;;
+                    *) echo "usage: sleep.sh sleep|limit" >&2; exit 2 ;;
+                  esac
+                  echo "guardara-scanner: ending instance $GUARDARA_INSTANCE ($1)"
+                  if ! aws autoscaling terminate-instance-in-auto-scaling-group --region "$AWS_REGION" \
+                    --instance-id "$GUARDARA_INSTANCE" --should-decrement-desired-capacity >/dev/null; then
+                    [ "$1" = sleep ] || systemctl start guardara-scanner.service
+                    exit 1
+                  fi
+                  [ "$1" = limit ] || sleep "${GUARDARA_SLEEP_WAIT:-600}"
                   EOF
 
                   cat >"$LIB/update.sh" <<'EOF'
@@ -627,7 +746,7 @@ Resources:
                   fi
                   if [ "$changed" = 1 ] && systemctl is-enabled --quiet guardara-scanner.service; then systemctl restart guardara-scanner.service; fi
                   EOF
-                  chmod 0755 "$LIB/run.sh" "$LIB/update.sh"
+                  chmod 0755 "$LIB/run.sh" "$LIB/update.sh" "$LIB/sleep.sh"
 
                   cat >"$UNITS/guardara-scanner.service" <<'EOF'
                   [Unit]
@@ -641,6 +760,7 @@ Resources:
                   ExecStart=/usr/local/lib/guardara/run.sh
                   Restart=always
                   RestartSec=60
+                  TimeoutStopSec=5min
                   Nice=10
 
                   [Install]
@@ -671,10 +791,29 @@ Resources:
                   [Install]
                   WantedBy=timers.target
                   EOF
+                  cat >"$UNITS/guardara-scanner-limit.service" <<'EOF'
+                  [Unit]
+                  Description=End Guardara's on-demand scanner VM at its time limit
+
+                  [Service]
+                  Type=oneshot
+                  ExecStart=/usr/local/lib/guardara/sleep.sh limit
+                  TimeoutStartSec=10min
+                  EOF
+
+                  cat >"$UNITS/guardara-scanner-limit.timer" <<'EOF'
+                  [Unit]
+                  Description=End Guardara's on-demand scanner VM after 3h15m
+
+                  [Timer]
+                  OnBootSec=3h15min
+                  AccuracySec=1min
+                  EOF
                   chmod 0644 "$UNITS"/guardara-scanner*
 
                   systemctl daemon-reload
                   systemctl enable guardara-scanner.service guardara-scanner-update.timer
+                  [ "$on_demand" != true ] || systemctl start guardara-scanner-limit.timer
                   for attempt in 1 2 3 4 5; do
                     if "$LIB/update.sh"; then break; fi
                     log "install attempt $attempt failed; trying again in ${RETRY_SECONDS}s"
@@ -685,10 +824,14 @@ Resources:
                   kinds="disk"
                   [ "$scan_data" = true ] && kinds="$kinds, S3"
                   [ "$scan_images" = true ] && kinds="$kinds, ECR"
-                  log "set up: the guardara-scanner service takes this $cloud account's scans ($kinds) in $region"
+                  how="keeps running"
+                  [ "$on_demand" != true ] || how="runs while Guardara AI has scans for it"
+                  log "set up: the guardara-scanner service takes this $cloud account's scans ($kinds) in $region; it $how"
   # One instance at a time, in either subnet. EC2 health checks: the group replaces the instance when
   # it stops, is terminated or fails its status checks, and the new one finds its token in
   # TokenSecret. A new launch template version (a new code, instance type or image) replaces it too.
+  # On demand the group may have none: it starts with one, which registers, and then runs only
+  # while Guardara AI has scans for it.
   ScannerGroup:
     Type: AWS::AutoScaling::AutoScalingGroup
     # The route lets it reach Guardara AI at first boot; TokenPolicy lets it read its token.
@@ -696,7 +839,7 @@ Resources:
     UpdatePolicy:
       AutoScalingRollingUpdate: { MinInstancesInService: 0, MaxBatchSize: 1 }
     Properties:
-      MinSize: "1"
+      MinSize: !If [OnDemand, "0", "1"]
       MaxSize: "1"
       DesiredCapacity: "1"
       LaunchTemplate:
@@ -719,3 +862,6 @@ Outputs:
   Region:
     Description: The region whose instance disks it scans
     Value: !Ref AWS::Region
+  OnDemand:
+    Description: Whether the VM runs only while it has scans to do (GuardaraRoleName)
+    Value: !If [OnDemand, "true", "false"]

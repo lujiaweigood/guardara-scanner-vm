@@ -5,7 +5,8 @@ small VM in your own AWS account, Azure subscription or Google Cloud project. It
 disks of the VMs in its region, reads the snapshots there with its own permissions, deletes them,
 and sends Guardara AI the results only (packages, vulnerabilities, OS configuration checks, leaked
 keys, malware indicators). Disk contents never leave your account. On AWS it can also take the
-account's S3 and ECR scans, the same way ([below](#s3-and-ecr-scans-aws-optional)).
+account's S3 and ECR scans, the same way ([below](#s3-and-ecr-scans-aws-optional)), and it can run
+only while it has scans to do ([below](#on-demand-aws)).
 
 Without it, Guardara AI still scans the account's configuration, and Guardara's own scanners take
 its disk scans where Guardara runs them. With a scanner VM the disk scans run in your account
@@ -19,9 +20,11 @@ instead. You don't install anything on your own VMs.
 | Network | a VPC of its own; outbound HTTPS only | a VNet of its own; outbound HTTP(S) only | a VPC network of its own; outbound HTTP(S) only |
 | Inbound access | none (Session Manager works) | none | none (OS Login, no project SSH keys) |
 | If it fails | an Auto Scaling group of one starts a new instance, which carries on with the token its stack keeps | Azure restarts it, with its disk | Compute Engine restarts it, with its disk |
+| Runs | only while it has scans to do, with `GuardaraRoleName`; otherwise all the time | all the time | all the time |
 
 Your cloud bills you for the VM, its disk and its temporary snapshots, and on AWS for the Secrets
-Manager secret that keeps its token. Each template lets you pick a bigger size.
+Manager secret that keeps its token. On AWS, on demand, the instance and its disk exist only while
+it scans. Each template lets you pick a bigger size.
 
 ## Deploy it
 
@@ -37,7 +40,8 @@ Manager secret that keeps its token. Each template lets you pick a bigger size.
    curl -fsSLO https://github.com/lujiaweigood/guardara-scanner-vm/releases/latest/download/aws-scanner-vm.yaml
    aws cloudformation deploy --region <region> --stack-name guardara-scanner-vm \
      --template-file aws-scanner-vm.yaml --capabilities CAPABILITY_IAM \
-     --parameter-overrides RegistrationCode=<code> GuardaraUrl=https://www.guardara.ai
+     --parameter-overrides RegistrationCode=<code> GuardaraUrl=https://www.guardara.ai \
+       GuardaraRoleName=GuardaraComplianceScanRole
    ```
 
    **Azure**
@@ -84,6 +88,45 @@ advisories in memory, beside the disk scanner's.
 Changing either one changes the VM's setup, so AWS replaces the instance. The new instance carries
 on with the token its stack keeps ([If it fails](#if-it-fails)), so you don't need a new code.
 
+### On demand (AWS)
+
+With `GuardaraRoleName` (the role the account gave Guardara AI, `GuardaraComplianceScanRole` unless
+you named it otherwise; the page's command adds it), the VM runs only while it has scans to do:
+
+- **Guardara AI starts it.** When one of its scans is queued and it is not running, Guardara AI
+  assumes that role, with the account's External ID, and sets the VM's Auto Scaling group to one
+  instance. The stack lets the role do that and nothing else: `autoscaling:SetDesiredCapacity`,
+  on this stack's group only (its ARN, and the group's tag `guardara-scanner-vm=<stack name>`). The
+  group holds one instance at most, so the role can start one VM, or stop it.
+- **It stops itself.** Once it has found nothing to scan for 3 minutes, the VM asks Guardara AI
+  whether it may stop. Guardara AI says no while one of its scans is still queued. On a yes, the VM
+  ends its own instance and lowers its group to none
+  (`terminate-instance-in-auto-scaling-group --should-decrement-desired-capacity`, its own group
+  only). Its instance and disk are deleted.
+- **Time limits.** Two hours after it starts it takes no new scan, finishes the one it has and
+  stops; Guardara AI starts a fresh instance for anything still queued. If it can't reach Guardara
+  AI then, it takes no new scan and keeps asking. At 3 hours 15 minutes a timer
+  (`guardara-scanner-limit.timer`) stops the scanner, which hands back its scan and deletes what
+  the scan made, then ends the instance and lowers its group to none. Guardara AI itself sets the
+  group to none once the VM's instance has run 3 hours 30 minutes, even if the instance failed to
+  end itself.
+- **If something goes wrong.** Guardara AI sets the group to one instance again every 5 minutes
+  until the VM says it is running. If it hasn't after 30 minutes (an instance that can't launch, or
+  can't reach Guardara AI), Guardara AI sets the group back to none and tries again later. After
+  each failure in a row it waits longer: 5 minutes, then 10, 20 and so on, up to 4 hours. The
+  account's page shows why it could not start the VM (the role can't be assumed, or may not start
+  it), without the role's ARN, account IDs or the External ID. A scan cut short leaves no snapshots
+  or volumes for long: what the scans make is tagged with the VM's Auto Scaling group
+  (`guardara-scan-deployment`), and the next instance deletes what an ended instance of the same
+  group left, after 2 hours. It never touches an attached volume, or another group's.
+
+Each start is a new instance: it takes the token its stack keeps, installs the latest Guardara
+Sensor and the advisories, and is scanning within a few minutes.
+
+Without `GuardaraRoleName` the VM keeps running, as before. To move a VM to on demand, or back,
+deploy its stack again with or without `GuardaraRoleName` (no new code needed): AWS replaces the
+instance, and the new one tells Guardara AI how it runs.
+
 ## What it is allowed to do
 
 The templates give the VM only what disk scanning needs:
@@ -99,6 +142,8 @@ The templates give the VM only what disk scanning needs:
   public access block and read their objects (`s3:GetObject`), using KMS keys through S3. Only with
   `ScanImages=true`: pull ECR images in its region, list ECS tasks and Lambda functions there and
   read their code and layers, using KMS keys through ECR. Nothing it reads is written anywhere.
+  Only with `GuardaraRoleName` (on demand): the instance may end itself in its own Auto Scaling
+  group, and the named role may set that group's size (none or one instance), nothing else.
 - **Azure**: two custom roles. *Guardara Scanner VM Disk Reader* (read VMs and disks) on the
   subscription, and *Guardara Scanner VM Disk Operator* (make, attach and delete snapshots and
   disks) on the scanner's own resource group only.
@@ -122,7 +167,8 @@ vulnerability advisory sources, and to the cloud's own APIs.
   it (Compute Engine's automatic restart). Either way it keeps its disk, and the token on it.
 
 If its token no longer works (you chose **Stop using it** or **Replace it** in Guardara AI), a new
-instance can't use it either: deploy again with a new code (below).
+instance can't use it either: deploy again with a new code (below). On demand, the same group
+starts each new instance when Guardara AI asks for one.
 
 ## Replace it
 
@@ -130,7 +176,8 @@ To register it again (say you chose **Replace it** in Guardara AI, or the code e
 started), make a new code on the account's page and run the same commands with it.
 
 - **AWS** replaces the instance (the code is in its launch template); the new instance registers
-  with the new code and keeps the new token. A stack made from an earlier template, which ran the
+  with the new code and keeps the new token. On demand, a VM that isn't running registers with the
+  new code the next time it starts. A stack made from an earlier template, which ran the
   VM as a lone instance, moves to the Auto Scaling group this way too: its instance never kept its
   token, so the move needs a new code.
 - **Azure** runs setup again on the same VM; it registers with the new code.
@@ -152,7 +199,8 @@ aws cloudformation delete-stack --region <region> --stack-name guardara-scanner-
 ```
 
 That deletes the Auto Scaling group and its instance, and the secret that kept the token (Secrets
-Manager may hold it for a recovery period first). If a scan was running, delete what it left: snapshots and volumes tagged `guardara-scan=true`
+Manager may hold it for a recovery period first). On demand, it also takes back the role's
+permission to start the VM. If a scan was running, delete what it left: snapshots and volumes tagged `guardara-scan=true`
 (`aws ec2 describe-snapshots --owner-ids self --filters Name=tag-key,Values=guardara-scan`,
 `aws ec2 describe-volumes --filters Name=tag-key,Values=guardara-scan`).
 
@@ -186,7 +234,7 @@ never prints the code or the token.
 
 | | Setup log | Afterwards |
 | --- | --- | --- |
-| AWS | `/var/log/cloud-init-output.log` (Session Manager, or **Get system log**) | `journalctl -u guardara-scanner -u guardara-scanner-update` |
+| AWS | `/var/log/cloud-init-output.log` (Session Manager, or **Get system log**) | `journalctl -u guardara-scanner -u guardara-scanner-update -u guardara-scanner-limit` |
 | Azure | the `guardara-setup` extension's status in the portal, `/var/log/azure/custom-script/handler.log` | the same `journalctl` command |
 | Google Cloud | `journalctl -u google-startup-scripts`, or the serial port output | the same `journalctl` command |
 
@@ -226,4 +274,8 @@ console, so a release changes what Guardara AI deploys only once the console ven
 
 The registration protocol is Guardara AI's `POST /api/scanner/register` with
 `{code, cloud, account, region, instance}`; it answers with the scanner's `gas_` token, or an error
-(401 wrong code, 409 wrong account, 410 used or expired, 429 too many tries).
+(401 wrong code, 409 wrong account, 410 used or expired, 429 too many tries). An instance that took
+the kept token says where it runs with `POST /api/scanner/instance` (`{instance}`, with the token).
+The AWS template adds `onDemand` (true or false) to both, and `group` (the Auto Scaling group's
+name) when on demand. An on-demand VM's `guardara-node hosted-scan` asks to stop with
+`POST /api/scanner/sleep` and exits with status 3 when Guardara AI agrees.

@@ -135,7 +135,7 @@ def aws_resource(name: str) -> str:
 check("Type: AWS::EC2::Instance" not in aws, "aws: no bare EC2 instance (the Auto Scaling group runs it)")
 group = aws_resource("ScannerGroup")
 check("Type: AWS::AutoScaling::AutoScalingGroup" in group, "aws: ScannerGroup is an Auto Scaling group")
-for line in ('MinSize: "1"', 'MaxSize: "1"', 'DesiredCapacity: "1"', "HealthCheckType: EC2",
+for line in ('MinSize: !If [OnDemand, "0", "1"]', 'MaxSize: "1"', 'DesiredCapacity: "1"', "HealthCheckType: EC2",
              "Version: !GetAtt LaunchTemplate.LatestVersionNumber", "VPCZoneIdentifier: [!Ref Subnet, !Ref Subnet2]"):
     check(line in group, f"aws: ScannerGroup has {line}")
 check("AutoScalingRollingUpdate: { MinInstancesInService: 0, MaxBatchSize: 1 }" in group,
@@ -161,6 +161,29 @@ check(aws.count("ec2:CreateTags") == 1 and tag_on_create is not None
       and '"ec2:CreateAction": [CreateSnapshot, CreateVolume]' in tag_on_create.group(1)
       and "instance/" not in tag_on_create.group(1),
       "aws: the VM tags only the snapshots and volumes it creates (so it can't tag an instance as the scanner)")
+
+# On demand (GuardaraRoleName): off unless named. Then the account's role may set the size of this
+# stack's group, and the instance may end itself in it; nothing else, and only that group (its ARN
+# and the tag it carries). The group may have none, and the setting reaches setup.sh.
+role_param = re.search(r"^  GuardaraRoleName:\n((?:    .*\n)+)", aws, re.M)
+check(role_param is not None and 'Default: ""' in role_param.group(1), "aws: GuardaraRoleName is empty by default (the VM keeps running)")
+check('  OnDemand: !Not [!Equals [!Ref GuardaraRoleName, ""]]\n' in aws, "aws: OnDemand is a role name given")
+group_arn = 'Resource: !Sub "arn:${AWS::Partition}:autoscaling:${AWS::Region}:${AWS::AccountId}:autoScalingGroup:*:autoScalingGroupName/${ScannerGroup}"'
+group_tag = 'Condition: { StringEquals: { "aws:ResourceTag/guardara-scanner-vm": !Ref "AWS::StackName" } }'
+for policy, role, action in (
+    ("WakePolicy", "!Ref GuardaraRoleName", "autoscaling:SetDesiredCapacity"),
+    ("SleepPolicy", "!Ref InstanceRole", "autoscaling:TerminateInstanceInAutoScalingGroup"),
+):
+    body = aws_resource(policy)
+    check("Type: AWS::IAM::Policy" in body and "Condition: OnDemand" in body, f"aws: {policy} only on demand")
+    check(f"Roles: [{role}]" in body, f"aws: {policy} is for {role}")
+    check(body.count("Action:") == 1 and f"Action: {action}\n" in body, f"aws: {policy} allows {action} only")
+    check(body.count("Resource:") == 1 and group_arn in body and group_tag in body, f"aws: {policy} is for the stack's own group only")
+check(re.findall(r"(?<!aws:)autoscaling:\w+", aws) == ["autoscaling:SetDesiredCapacity", "autoscaling:TerminateInstanceInAutoScalingGroup"],
+      "aws: no other Auto Scaling permission")
+check('PolicyName: !Join ["-", [GuardaraScannerVmWake, !Select [2, !Split ["/", !Ref "AWS::StackId"]]]]' in aws_resource("WakePolicy"),
+      "aws: the role's wake policy is named for the stack, so VMs in other regions can share the role")
+check('- "GUARDARA_ON_DEMAND=\'"\n                - !If [OnDemand, "true", "false"]' in aws, "aws: OnDemand reaches setup.sh as GUARDARA_ON_DEMAND")
 
 # The user data is setup.sh without its comment lines (tools/render.py: EC2 allows 16 KB), and
 # nothing else: every line it keeps is setup.sh's, in order, and the setup tests pass on it too.
