@@ -18,6 +18,18 @@ TOKEN2=gas_secondSECONDsecondSECONDsecondSE
 passed=0
 failed=0
 
+# Guardara's release key verifies the real releases; the tests sign theirs with a key of their own,
+# put in its place in a copy of the setup script.
+KEYS=$(mktemp -d)
+trap 'rm -rf "$KEYS"' EXIT
+REAL_KEY=MCowBQYDK2VwAyEACRD3lhVbdgPCUo1K65U/yzXBc6y8aRJHEgN5OX344jY=
+openssl genpkey -algorithm ed25519 -out "$KEYS/release.pem" 2>/dev/null
+openssl genpkey -algorithm ed25519 -out "$KEYS/other.pem" 2>/dev/null
+TEST_KEY=$(openssl pkey -in "$KEYS/release.pem" -pubout -outform DER | base64 -w0)
+[ "$(grep -c "$REAL_KEY" "$SETUP")" = 1 ] || { echo "FAIL: $SETUP does not carry Guardara's release key once"; exit 1; }
+sed "s#$REAL_KEY#$TEST_KEY#" "$SETUP" >"$KEYS/setup.sh"
+SETUP="$KEYS/setup.sh"
+
 # A fresh fake world: $T/root is the VM's /, $T/bin holds the fakes, $T/fake their settings and logs.
 world() {
   T=$(mktemp -d)
@@ -64,11 +76,13 @@ case "$url" in
     for h in "${headers[@]}"; do [ "${h#@}" != "$h" ] && cat "${h#@}" >>"$F/instance-headers.log"; done
     cp "${data#@}" "$F/instance-body"
     printf '%s' "$(cat "$F/instance-status" 2>/dev/null || echo 200)" ;;
-  */api/downloads/node/latest/*)
-    name="${url##*/}"
+  */api/downloads/node/*/*)
+    # $F/release is the latest release, under "latest" and its own tag; $F/tags/<tag> any other.
+    name="${url##*/}" tag="${url%/*}" tag="${tag##*/}" dir="$F/release"
+    [ "$tag" = latest ] || [ "$tag" = "$(cat "$F/release-version")" ] || dir="$F/tags/$tag"
     for h in "${headers[@]}"; do [ "${h#@}" != "$h" ] && cat "${h#@}" >>"$F/download-headers.log"; done
-    [ -f "$F/release/$name" ] || exit 22
-    emit <"$F/release/$name" ;;
+    [ -f "$dir/$name" ] || exit 22
+    emit <"$dir/$name" ;;
   *) echo "fake curl: unexpected URL $url" >&2; exit 6 ;;
 esac
 FAKE
@@ -108,7 +122,10 @@ case "$op" in
     echo ;;
   "secretsmanager put-secret-value")
     case "$value" in
-      file://*) cp "${value#file://}" "$F/secret" ;;
+      file://*)
+        # $F/put-drops: that many writes are answered but not kept.
+        drops=$(cat "$F/put-drops" 2>/dev/null || echo 0)
+        if [ "$drops" -gt 0 ]; then echo $((drops - 1)) >"$F/put-drops"; else cp "${value#file://}" "$F/secret"; fi ;;
       *) echo "fake aws: the value must come from a file" >&2; exit 2 ;;
     esac
     echo '{"Name": "TokenSecret-test"}' ;;
@@ -128,12 +145,13 @@ FAKE
   release
 }
 
-# A fake Guardara Sensor release: the plain package for this machine, other flavours beside it.
-release() {
-  local v=v9.9.9 arch pkg
+# A fake Guardara Sensor release, the latest: the plain package for this machine, other flavours
+# beside it, and SHA256SUMS signed as Guardara's releases are (guardara-standalone internal/release).
+release() { # [version]
+  local v="${1:-v9.9.9}" arch pkg
   case "$(uname -m)" in aarch64 | arm64) arch=arm64 ;; *) arch=x64 ;; esac
   pkg="guardara-node-$v-linux-$arch"
-  rm -rf "$T/fake/build" && mkdir -p "$T/fake/build/$pkg"
+  rm -rf "${T:?}/fake/build" "$T/fake/release" && mkdir -p "$T/fake/build/$pkg" "$T/fake/release"
   cat >"$T/fake/build/$pkg/guardara-node" <<'FAKE'
 #!/bin/sh
 echo "$*" >>"$FAKE_DIR/guardara-node.log"
@@ -142,7 +160,19 @@ FAKE
   tar -czf "$T/fake/release/$pkg.tar.gz" -C "$T/fake/build" "$pkg"
   printf 'not a package' >"$T/fake/release/$pkg-ebpf.tar.gz"
   (cd "$T/fake/release" && sha256sum "$pkg-ebpf.tar.gz" "$pkg.tar.gz" >SHA256SUMS)
+  echo "$v" >"$T/fake/release-version"
+  sign "$v"
   PKG="$pkg.tar.gz"
+}
+
+# Signs the latest release's SHA256SUMS for a version (the release's own, or another), with the
+# tests' release key or another.
+sign() { # version [key]
+  local sig
+  # pkeyutl signs Ed25519 in one go, so it reads the message from a file, not a pipe.
+  printf 'guardara-release-signature-v1\n%s\n' "$1" | cat - "$T/fake/release/SHA256SUMS" >"$T/fake/signed"
+  sig=$(openssl pkeyutl -sign -inkey "${2:-$KEYS/release.pem}" -rawin -in "$T/fake/signed" | base64 -w0)
+  printf '{\n  "format": "guardara-release-signature-v1",\n  "version": "%s",\n  "key": "test",\n  "signature": "%s"\n}\n' "$1" "$sig" >"$T/fake/release/SHA256SUMS.sig"
 }
 
 run_setup() { # cloud code [url]
@@ -164,6 +194,11 @@ check() { if eval "$1"; then ok; else no "$1"; fi; }
 has() { grep -q -- "$2" "$1" 2>/dev/null; }
 mode() { stat -c %a "$1"; }
 bodies() { cat "$T"/fake/body.* 2>/dev/null; }
+attempts() { for b in "$T"/fake/body.*; do python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["attempt"])' "$b"; done; }
+update() {
+  env -i PATH="$T/bin:$PATH" FAKE_DIR="$T/fake" GUARDARA_ROOT="$T/root" "$T/root/usr/local/lib/guardara/update.sh" >"$T/out" 2>&1
+  rc=$?
+}
 
 for cloud in aws azure gcp; do
   name="registers and installs on $cloud"
@@ -180,9 +215,12 @@ for cloud in aws azure gcp; do
   check '! has "$T/fake/argv.log" "$TOKEN"'         # nor the token
   check '! has "$T/out" "$CODE" && ! has "$T/out" "$TOKEN"'
   check 'bodies | python3 -c "import json,sys; b=json.load(sys.stdin); assert b[\"code\"]==\"$CODE\" and b[\"cloud\"]==\"$cloud\", b"'
+  check 'attempts | grep -Eqx "[A-Za-z0-9_-]{24}"'   # names its registration attempt
+  check '[ ! -e "$T/root/etc/guardara/registration-attempt" ]' # and forgets it once registered
   check 'has "$T/fake/download-headers.log" "Authorization: Bearer $TOKEN"'
   check '[ -x "$T/root/usr/local/bin/guardara-node" ]'
   check 'has "$T/root/var/lib/guardara/package" "$PKG"'
+  check '[ "$(cat "$T/root/var/lib/guardara/version")" = v9.9.9 ]'
   check 'has "$T/fake/guardara-node.log" "sync-vulndb $T/root/var/lib/guardara/osv Ubuntu"'
   check 'has "$T/root/etc/guardara/scanner.env" "GUARDARA_HOSTED_DISK_CLOUD=$cloud"'
   check 'has "$T/root/etc/guardara/scanner.env" "GUARDARA_SCANNER_API_URL=https://guardara.example/api/scanner"'
@@ -248,7 +286,7 @@ check 'has "$T/fake/run.log" "hosted-scan token=$TOKEN"'
 check 'has "$T/root/etc/systemd/system/guardara-scanner.service" "ExecStart=/usr/local/lib/guardara/run.sh"'
 if command -v shellcheck >/dev/null; then
   name="the generated scripts pass shellcheck"
-  shellcheck -s sh "$T/root/usr/local/lib/guardara/run.sh" "$T/root/usr/local/lib/guardara/update.sh" "$T/root/usr/local/lib/guardara/sleep.sh" >"$T/out" 2>&1
+  shellcheck -s sh -e SC1091 "$T/root/usr/local/lib/guardara/run.sh" "$T/root/usr/local/lib/guardara/update.sh" "$T/root/usr/local/lib/guardara/sleep.sh" >"$T/out" 2>&1
   rc=$?
   check '[ $rc -eq 0 ]'
 else
@@ -259,6 +297,7 @@ rm -rf "$T"
 name="keeps its token when run again with the same code"
 world
 run_setup gcp "$CODE"
+first=$(attempts)
 printf '%s\n' "$TOKEN2" >"$T/fake/token"
 rm -f "$T"/fake/body.*
 run_setup gcp "$CODE"
@@ -274,6 +313,7 @@ run_setup gcp "$CODE2"
 check '[ $rc -eq 0 ]'
 check 'bodies | grep -q "$CODE2"'
 check '[ "$(cat "$T/root/etc/guardara/scanner-token")" = "$TOKEN2" ]'
+check '[ -n "$(attempts)" ] && [ "$(attempts)" != "$first" ]' # a new registration, a new attempt
 rm -rf "$T"
 
 name="a refused registration leaves no token and says why"
@@ -300,6 +340,17 @@ run_setup aws "$CODE"
 check '[ $rc -eq 0 ]'
 check '[ "$(grep -c /api/scanner/register "$T/fake/argv.log")" = 4 ]'
 check '[ "$(cat "$T/root/etc/guardara/scanner-token")" = "$TOKEN" ]'
+rm -rf "$T"
+
+name="a registration whose reply never came is tried again as the same attempt"
+world
+for _ in $(seq 1 60); do echo 000; done >"$T/fake/statuses"
+run_setup aws "$CODE"
+check '[ $rc -ne 0 ] && has "$T/out" "could not reach Guardara AI to register"'
+check '[ "$(mode "$T/root/etc/guardara/registration-attempt")" = 600 ]'
+run_setup aws "$CODE"
+check '[ $rc -eq 0 ] && [ "$(cat "$T/root/etc/guardara/scanner-token")" = "$TOKEN" ]'
+check '[ "$(attempts | wc -l)" = 61 ] && [ "$(attempts | sort -u | wc -l)" = 1 ]'
 rm -rf "$T"
 
 name="a reply that is not a token is not kept"
@@ -330,31 +381,69 @@ check '[ ! -e "$T/root/usr/local/bin/guardara-node" ]'
 check 'has "$T/out" "install attempt 5 failed"'
 rm -rf "$T"
 
+for bad in "no signature" "a signature for another version" "a signature by another key" "SHA256SUMS changed after signing"; do
+  name="a release with $bad is not installed"
+  world
+  case "$bad" in
+    "no signature") rm "$T/fake/release/SHA256SUMS.sig" ;;
+    "a signature for another version") sign v9.9.8 ;;
+    "a signature by another key") sign v9.9.9 "$KEYS/other.pem" ;;
+    *) echo "0000000000000000000000000000000000000000000000000000000000000000  guardara-node-v9.9.9-linux-x64.zip" >>"$T/fake/release/SHA256SUMS" ;;
+  esac
+  run_setup gcp "$CODE"
+  check '[ $rc -eq 0 ]' # setup finishes; the timer tries again later
+  check '[ ! -e "$T/root/usr/local/bin/guardara-node" ] && has "$T/out" "install attempt 5 failed"'
+  check '! has "$T/fake/argv.log" "$PKG"' # the package is never downloaded
+  rm -rf "$T"
+done
+
 name="update.sh does nothing when the package and advisories are current"
 world
 run_setup aws "$CODE"
 : >"$T/fake/guardara-node.log"
 : >"$T/fake/systemctl.log"
-env -i PATH="$T/bin:$PATH" FAKE_DIR="$T/fake" GUARDARA_ROOT="$T/root" "$T/root/usr/local/lib/guardara/update.sh" >"$T/out" 2>&1
-rc=$?
+update
 check '[ $rc -eq 0 ]'
 check '[ ! -s "$T/fake/guardara-node.log" ]'
 check '! has "$T/fake/systemctl.log" restart'
-name="update.sh installs a new release and restarts the scanner"
-sed -i 's/v9.9.9/v9.9.10/' "$T/fake/release/SHA256SUMS"
-mv "$T/fake/release/$PKG" "$T/fake/release/${PKG/v9.9.9/v9.9.10}"
-rm -rf "$T/fake/build" && mkdir -p "$T/fake/build"
-pkgdir="${PKG%.tar.gz}"; pkgdir="${pkgdir/v9.9.9/v9.9.10}"
-mkdir -p "$T/fake/build/$pkgdir" && printf '#!/bin/sh\necho "$*" >>"$FAKE_DIR/guardara-node.log"\n' >"$T/fake/build/$pkgdir/guardara-node"
-chmod +x "$T/fake/build/$pkgdir/guardara-node"
-tar -czf "$T/fake/release/$pkgdir.tar.gz" -C "$T/fake/build" "$pkgdir"
-(cd "$T/fake/release" && sha256sum "$pkgdir.tar.gz" >SHA256SUMS)
-env -i PATH="$T/bin:$PATH" FAKE_DIR="$T/fake" GUARDARA_ROOT="$T/root" "$T/root/usr/local/lib/guardara/update.sh" >"$T/out" 2>&1
-rc=$?
+name="update.sh installs a new release, all from that release, and restarts the scanner"
+release v9.9.10
+: >"$T/fake/argv.log"
+update
 check '[ $rc -eq 0 ]'
-check 'has "$T/out" "installed $pkgdir.tar.gz"'
+check 'has "$T/out" "installed $PKG"'
+check '[ "$(cat "$T/root/var/lib/guardara/version")" = v9.9.10 ] && has "$T/root/var/lib/guardara/package" "$PKG"'
+check 'has "$T/fake/argv.log" "/node/latest/SHA256SUMS\$" && has "$T/fake/argv.log" "/node/v9.9.10/SHA256SUMS\$"'
+check 'has "$T/fake/argv.log" "/node/v9.9.10/SHA256SUMS.sig\$" && has "$T/fake/argv.log" "/node/v9.9.10/$PKG\$"'
 check 'has "$T/fake/guardara-node.log" sync-vulndb'
 check 'has "$T/fake/systemctl.log" "restart guardara-scanner.service"'
+for bad in "a signature for another version" "a signature by another key" "no signature"; do
+  name="update.sh keeps the installed release when the latest has $bad"
+  release v9.9.11
+  case "$bad" in
+    "no signature") rm "$T/fake/release/SHA256SUMS.sig" ;;
+    "a signature for another version") sign v9.9.12 ;;
+    *) sign v9.9.11 "$KEYS/other.pem" ;;
+  esac
+  : >"$T/fake/argv.log"
+  : >"$T/fake/systemctl.log"
+  update
+  check '[ $rc -ne 0 ] && [ "$(cat "$T/root/var/lib/guardara/version")" = v9.9.10 ]'
+  check '! has "$T/fake/argv.log" "$PKG" && ! has "$T/fake/systemctl.log" restart'
+done
+name="update.sh does not go back to an older release"
+release v9.9.8
+: >"$T/fake/argv.log"
+: >"$T/fake/systemctl.log"
+update
+check '[ $rc -eq 0 ] && has "$T/out" "kept v9.9.10; the latest release, v9.9.8, is older"'
+check '[ "$(cat "$T/root/var/lib/guardara/version")" = v9.9.10 ]'
+check '! has "$T/fake/argv.log" "$PKG" && ! has "$T/fake/systemctl.log" restart'
+name="update.sh installs over a VM from before it kept the version"
+rm "$T/root/var/lib/guardara/version"
+release v9.9.11
+update
+check '[ $rc -eq 0 ] && [ "$(cat "$T/root/var/lib/guardara/version")" = v9.9.11 ]'
 rm -rf "$T"
 
 # Self-healing on AWS: the stack's secret keeps the token for an instance that replaces this one.
@@ -419,10 +508,21 @@ world
 touch "$T/fake/aws-fail"
 TOKEN_SECRET="$SECRET_ARN" run_setup aws "$CODE"
 check '[ $rc -eq 0 ]'
-check '[ "$(grep -c "secretsmanager" "$T/fake/argv.log")" = 7 ]' # six reads, one write
+check '[ "$(grep -c "secretsmanager" "$T/fake/argv.log")" = 12 ]' # six reads, six writes
 check 'has "$T/out" "could not read the token this VM.s stack keeps; registering with the code"'
-check 'has "$T/out" "could not keep the token in this VM.s stack (An error occurred (AccessDeniedException)"'
+check 'has "$T/out" "WARNING: could not keep the token in this VM.s stack (An error occurred (AccessDeniedException)"'
 check '[ "$(cat "$T/root/etc/guardara/scanner-token")" = "$TOKEN" ]'
+rm -rf "$T"
+
+name="a token the secret did not keep is written again until it reads back"
+world
+echo 2 >"$T/fake/put-drops"
+TOKEN_SECRET="$SECRET_ARN" run_setup aws "$CODE"
+check '[ $rc -eq 0 ]'
+check '[ "$(cat "$T/fake/secret")" = "$(code_sha "$CODE") $TOKEN" ]'
+check '[ "$(grep -c "secretsmanager put-secret-value" "$T/fake/argv.log")" = 3 ]'
+check 'has "$T/out" "kept the token in this VM.s stack" && ! has "$T/out" WARNING'
+check '! has "$T/fake/argv.log" "$TOKEN" && ! has "$T/out" "$TOKEN"'
 rm -rf "$T"
 
 name="a kept value that is not a token is ignored"
@@ -500,10 +600,14 @@ check '[ $rc -eq 0 ]'
 check 'has "$T/fake/run.log" "hosted-scan limit=6200 idle=180"' # 2 hours from boot
 check 'has "$T/fake/aws.log" "autoscaling terminate-instance-in-auto-scaling-group us-west-2 i-0abc --should-decrement-desired-capacity"'
 check 'has "$T/out" "ending instance i-0abc (sleep)"'
-name="on demand: started again late in its 2 hours, it still gets 10 minutes"
+name="on demand: started again late in its 2 hours, it gets what is left of them"
 : >"$T/fake/run.log"
 service 7100
-check 'has "$T/fake/run.log" "hosted-scan limit=600 idle=180"'
+check 'has "$T/fake/run.log" "hosted-scan limit=100 idle=180"'
+name="on demand: started again past its 2 hours, it gets 0 (no job, it asks to sleep at once)"
+: >"$T/fake/run.log"
+service 7300
+check 'has "$T/fake/run.log" "hosted-scan limit=0 idle=180"'
 name="on demand: any other exit is the service's to restart, with no instance ended"
 : >"$T/fake/aws.log"
 echo 1 >"$T/fake/node-status"
