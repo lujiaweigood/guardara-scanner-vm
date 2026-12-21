@@ -39,15 +39,20 @@ publishing a release on GitHub's Releases page, publishes the release assets
 ## Rules
 
 - **The code and the token are secrets.** setup.sh never puts them on a command line or in a log:
-  the code goes in a request body file, the token in a root-only file (0600) and a header file.
+  the code goes in a request body file, the token in a root-only file (0600) and a header file,
+  and on AWS in the stack's own Secrets Manager secret (written from a file, never an argument).
   Never print, commit or paste a real `gsv_` or `gas_` value; the tests use obvious fakes.
 - **Least privilege.** The VM's permissions are what disk scanning needs, scoped to the region,
-  to resources tagged or labelled `guardara-scan=true`, and to attaching to itself. Don't widen
-  them without saying why in the PR.
+  to resources tagged or labelled `guardara-scan=true`, and to attaching to itself (on AWS, the
+  instance its Auto Scaling group tags with the stack's name). Don't widen them without saying
+  why in the PR.
 - **No inbound access**, outbound web only.
-- **A new code must reach the VM**: AWS replaces the instance (launch template), Google Cloud
-  replaces it (startup script), Azure re-runs setup (CustomScript extension with a new
-  `forceUpdateTag`). Keep that true when you change how setup runs.
+- **A new code must reach the VM**: AWS replaces the instance (a new launch template version
+  rolls the Auto Scaling group), Google Cloud replaces it (startup script), Azure re-runs setup
+  (CustomScript extension with a new `forceUpdateTag`). Keep that true when you change how setup runs.
+- **A replacement must not need a new code** (AWS): the VM keeps its token in the stack's
+  `TokenSecret` and a new instance takes it from there. Don't change `TokenSecret`'s properties in
+  a later version: CloudFormation would reset the secret and the next replacement couldn't register.
 - No secrets in code, logs, commits, PRs or chat.
 
 ## Conventions

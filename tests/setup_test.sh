@@ -71,7 +71,45 @@ FAKE
 #!/bin/sh
 echo "$*" >>"$FAKE_DIR/systemctl.log"
 FAKE
-  chmod +x "$T/bin/curl" "$T/bin/systemctl"
+  cat >"$T/bin/aws" <<'FAKE'
+#!/bin/bash
+# Fake AWS CLI: the stack's token secret, kept in $FAKE_DIR/secret. $FAKE_DIR/aws-fail makes every call fail.
+F="$FAKE_DIR"
+printf '%s\n' "$*" >>"$F/argv.log"
+if [ -f "$F/aws-fail" ]; then
+  echo "An error occurred (AccessDeniedException): not allowed for the test" >&2
+  exit 254
+fi
+op="$1 $2"
+shift 2
+id="" value="" region="" query="" output=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --region) region="$2"; shift 2 ;;
+    --secret-id) id="$2"; shift 2 ;;
+    --secret-string) value="$2"; shift 2 ;;
+    --query) query="$2"; shift 2 ;;
+    --output) output="$2"; shift 2 ;;
+    *) echo "fake aws: unexpected $1" >&2; exit 2 ;;
+  esac
+done
+echo "$op $region $id" >>"$F/aws.log"
+case "$op" in
+  "secretsmanager get-secret-value")
+    [ "$query $output" = "SecretString text" ] || { echo "fake aws: query the SecretString as text" >&2; exit 2; }
+    cat "$F/secret"
+    echo ;;
+  "secretsmanager put-secret-value")
+    case "$value" in
+      file://*) cp "${value#file://}" "$F/secret" ;;
+      *) echo "fake aws: the value must come from a file" >&2; exit 2 ;;
+    esac
+    echo '{"Name": "TokenSecret-test"}' ;;
+  *) echo "fake aws: unexpected $op" >&2; exit 2 ;;
+esac
+FAKE
+  printf 'none' >"$T/fake/secret"
+  chmod +x "$T/bin/curl" "$T/bin/systemctl" "$T/bin/aws"
   printf '%s\n' "$TOKEN" >"$T/fake/token"
   release
 }
@@ -97,6 +135,7 @@ run_setup() { # cloud code [url]
   env -i PATH="$T/bin:$PATH" HOME="$T" FAKE_DIR="$T/fake" GUARDARA_ROOT="$T/root" GUARDARA_RETRY_SECONDS=0 \
     GUARDARA_CLOUD="$1" GUARDARA_REGISTRATION_CODE="$2" GUARDARA_URL="${3:-https://guardara.example}" \
     GUARDARA_SCAN_DATA="${SCAN_DATA:-}" GUARDARA_SCAN_IMAGES="${SCAN_IMAGES:-}" \
+    GUARDARA_TOKEN_SECRET="${TOKEN_SECRET:-}" \
     bash "$SETUP" >"$T/out" 2>&1
   rc=$?
 }
@@ -300,6 +339,85 @@ check 'has "$T/out" "installed $pkgdir.tar.gz"'
 check 'has "$T/fake/guardara-node.log" sync-vulndb'
 check 'has "$T/fake/systemctl.log" "restart guardara-scanner.service"'
 rm -rf "$T"
+
+# Self-healing on AWS: the stack's secret keeps the token for an instance that replaces this one.
+SECRET_ARN="arn:aws:secretsmanager:us-west-2:111122223333:secret:TokenSecret-AbCdEf123456-XyZ12a"
+code_sha() { printf '%s' "$1" | sha256sum | cut -d' ' -f1; }
+new_instance() { rm -rf "${T:?}/root" "$T"/fake/body.* && mkdir -p "$T/root" && : >"$T/fake/argv.log"; }
+
+name="keeps its token in the stack's secret on AWS"
+world
+TOKEN_SECRET="$SECRET_ARN" run_setup aws "$CODE"
+check '[ $rc -eq 0 ]'
+check '[ "$(cat "$T/fake/secret")" = "$(code_sha "$CODE") $TOKEN" ]'
+check 'has "$T/fake/aws.log" "secretsmanager put-secret-value us-west-2 $SECRET_ARN"'
+check '! has "$T/fake/argv.log" "$TOKEN" && ! has "$T/fake/argv.log" "$CODE"' # never on a command line
+check '! has "$T/out" "$TOKEN"'
+check 'has "$T/out" "kept the token in this VM.s stack"'
+check '[ "$(cat "$T/root/etc/guardara/scanner-token")" = "$TOKEN" ]'
+name="an instance that replaces it takes the kept token, not the used code"
+new_instance
+echo 410 >"$T/fake/statuses" # the code is used: registering again would fail
+TOKEN_SECRET="$SECRET_ARN" run_setup aws "$CODE"
+check '[ $rc -eq 0 ]'
+check '[ -z "$(bodies)" ]'
+check '[ "$(cat "$T/root/etc/guardara/scanner-token")" = "$TOKEN" ]'
+check '[ "$(mode "$T/root/etc/guardara/scanner-token")" = 600 ]'
+check 'has "$T/out" "this instance replaced one that registered"'
+check '! has "$T/out" "$TOKEN" && ! has "$T/fake/argv.log" "$TOKEN"'
+check 'has "$T/fake/systemctl.log" "start guardara-scanner.service"'
+name="a new code (Replace it) registers and keeps the new token"
+new_instance
+: >"$T/fake/statuses"
+printf '%s\n' "$TOKEN2" >"$T/fake/token"
+TOKEN_SECRET="$SECRET_ARN" run_setup aws "$CODE2"
+check '[ $rc -eq 0 ]'
+check 'bodies | grep -q "$CODE2"'
+check '[ "$(cat "$T/root/etc/guardara/scanner-token")" = "$TOKEN2" ]'
+check '[ "$(cat "$T/fake/secret")" = "$(code_sha "$CODE2") $TOKEN2" ]'
+name="a replacement with the old code after a new one registers is not given the new token"
+new_instance
+echo 410 >"$T/fake/statuses"
+TOKEN_SECRET="$SECRET_ARN" run_setup aws "$CODE"
+check '[ $rc -ne 0 ] && has "$T/out" "refused the registration (HTTP 410)"'
+check '[ ! -e "$T/root/etc/guardara/scanner-token" ]'
+check '[ "$(cat "$T/fake/secret")" = "$(code_sha "$CODE2") $TOKEN2" ]' # the secret keeps the newer token
+rm -rf "$T"
+
+name="a secret it can't read: registers with the code, says it can't keep the token"
+world
+touch "$T/fake/aws-fail"
+TOKEN_SECRET="$SECRET_ARN" run_setup aws "$CODE"
+check '[ $rc -eq 0 ]'
+check '[ "$(grep -c "secretsmanager" "$T/fake/argv.log")" = 7 ]' # six reads, one write
+check 'has "$T/out" "could not read the token this VM.s stack keeps; registering with the code"'
+check 'has "$T/out" "could not keep the token in this VM.s stack (An error occurred (AccessDeniedException)"'
+check '[ "$(cat "$T/root/etc/guardara/scanner-token")" = "$TOKEN" ]'
+rm -rf "$T"
+
+name="a kept value that is not a token is ignored"
+world
+printf '%s not-a-token' "$(code_sha "$CODE")" >"$T/fake/secret"
+TOKEN_SECRET="$SECRET_ARN" run_setup aws "$CODE"
+check '[ $rc -eq 0 ] && bodies | grep -q "$CODE"'
+check '[ "$(cat "$T/root/etc/guardara/scanner-token")" = "$TOKEN" ]'
+rm -rf "$T"
+
+name="without a token secret (Azure, Google Cloud, older AWS templates) it never calls AWS"
+world
+run_setup aws "$CODE"
+check '[ $rc -eq 0 ] && [ ! -e "$T/fake/aws.log" ]'
+rm -rf "$T"
+
+name="a token secret outside AWS, or one that is not a secret ARN, stops setup"
+for bad in "gcp|$SECRET_ARN|AWS only" "aws|arn:aws:ssm:us-west-2:111122223333:parameter/x|secret's ARN" "aws|TokenSecret|secret's ARN"; do
+  world
+  IFS='|' read -r c s why <<<"$bad"
+  TOKEN_SECRET="$s" run_setup "$c" "$CODE"
+  check '[ $rc -ne 0 ] && has "$T/out" "$why"'
+  check '[ -z "$(bodies)" ]'
+  rm -rf "$T"
+done
 
 echo "$passed passed, $failed failed"
 [ "$failed" -eq 0 ]

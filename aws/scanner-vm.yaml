@@ -4,8 +4,8 @@ Description: >-
   one EC2 instance in this account and region. It snapshots this region's instances, reads the
   snapshots here with its own instance role, and sends Guardara AI the results only. Optionally it
   also samples this region's S3 buckets and scans its ECR images and Lambda packages, in place. It
-  runs in a VPC of its own with no inbound access. Register it with a one-time code from the
-  account's page in Guardara AI.
+  runs in a VPC of its own with no inbound access, in an Auto Scaling group of one that replaces it
+  if it fails. Register it with a one-time code from the account's page in Guardara AI.
 
 Metadata:
   AWS::CloudFormation::Interface:
@@ -111,6 +111,23 @@ Resources:
     Properties:
       SubnetId: !Ref Subnet
       RouteTableId: !Ref RouteTable
+  # A second Availability Zone, so the Auto Scaling group can start a replacement when the first
+  # zone can't.
+  Subnet2:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.248.0.64/26
+      AvailabilityZone: !Select [1, !GetAZs ""]
+      MapPublicIpOnLaunch: false
+      Tags:
+        - { Key: Name, Value: guardara-scanner-vm }
+        - { Key: CreatedBy, Value: guardara-scanner-vm }
+  Subnet2Routes:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref Subnet2
+      RouteTableId: !Ref RouteTable
   SecurityGroup:
     Type: AWS::EC2::SecurityGroup
     Properties:
@@ -123,8 +140,8 @@ Resources:
         - { Key: CreatedBy, Value: guardara-scanner-vm }
 
   # The instance's own permissions. AmazonSSMManagedInstanceCore lets an admin open a Session
-  # Manager shell on it (there is no SSH). The disk policy below is everything else, with the S3
-  # and ECR policies only when ScanData or ScanImages is on.
+  # Manager shell on it (there is no SSH). The token and disk policies below are everything else,
+  # with the S3 and ECR policies only when ScanData or ScanImages is on.
   InstanceRole:
     Type: AWS::IAM::Role
     Properties:
@@ -144,10 +161,36 @@ Resources:
     Properties:
       Roles: [!Ref InstanceRole]
 
+  # Where the VM keeps its scanner token, so an instance that replaces it (the Auto Scaling group
+  # starts one when the VM fails or is terminated) carries on without a new code. The VM writes the
+  # token here when it registers; this placeholder is all the template ever sets. Leave this
+  # resource as it is in later versions: a change would make CloudFormation reset the secret.
+  TokenSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Description: Guardara scanner VM's token (written by the VM; deleted with this stack)
+      SecretString: none
+      Tags:
+        - { Key: CreatedBy, Value: guardara-scanner-vm }
+  TokenPolicy:
+    Type: AWS::IAM::Policy
+    Properties:
+      PolicyName: GuardaraScannerVmToken
+      Roles: [!Ref InstanceRole]
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: KeepItsOwnToken
+            Effect: Allow
+            Action: [secretsmanager:GetSecretValue, secretsmanager:PutSecretValue]
+            Resource: !Ref TokenSecret
+
   # Disk scans: snapshot an instance's volume, restore it as a volume attached to the scanner only,
   # read it, and delete both. Everything the scanner makes is tagged guardara-scan, and it can
   # attach, detach and delete nothing else. It cannot change, stop or detach anything from the
-  # instances it scans. The same permissions as Guardara Sensor's deploy/iam/snapshot-scanner-role.yaml.
+  # instances it scans. The same permissions as Guardara Sensor's deploy/iam/snapshot-scanner-role.yaml,
+  # except that the scanner is the instance the Auto Scaling group tags with this stack's name (its
+  # ID changes when the group replaces it); the scanner itself can tag only what it creates.
   DiskScanPolicy:
     Type: AWS::IAM::Policy
     Properties:
@@ -194,7 +237,8 @@ Resources:
           - Sid: ToTheScannerOnly
             Effect: Allow
             Action: [ec2:AttachVolume, ec2:DetachVolume]
-            Resource: !Sub "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:instance/${Scanner}"
+            Resource: !Sub "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:instance/*"
+            Condition: { StringEquals: { "aws:ResourceTag/guardara-scanner-vm": !Ref "AWS::StackName" } }
           - Sid: DeleteScanVolumes
             Effect: Allow
             Action: ec2:DeleteVolume
@@ -312,6 +356,11 @@ Resources:
     Type: AWS::EC2::LaunchTemplate
     Properties:
       LaunchTemplateData:
+        ImageId: "{{resolve:ssm:/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64}}"
+        InstanceType: !Ref InstanceType
+        IamInstanceProfile: { Arn: !GetAtt InstanceProfile.Arn }
+        NetworkInterfaces:
+          - { DeviceIndex: 0, AssociatePublicIpAddress: true, DeleteOnTermination: true, Groups: [!Ref SecurityGroup] }
         MetadataOptions: { HttpEndpoint: enabled, HttpTokens: required, HttpPutResponseHopLimit: 1 }
         BlockDeviceMappings:
           - DeviceName: /dev/xvda
@@ -334,32 +383,41 @@ Resources:
                 - "GUARDARA_SCAN_IMAGES='"
                 - !Ref ScanImages
                 - "'\n"
+                - "GUARDARA_TOKEN_SECRET='"
+                - !Ref TokenSecret
+                - "'\n"
                 - |
                   #@include scanner/setup.sh
-  Scanner:
-    Type: AWS::EC2::Instance
-    # The route lets it reach Guardara AI at first boot.
-    DependsOn: [DefaultRoute, SubnetRoutes]
+  # One instance at a time, in either subnet. EC2 health checks: the group replaces the instance when
+  # it stops, is terminated or fails its status checks, and the new one finds its token in
+  # TokenSecret. A new launch template version (a new code, instance type or image) replaces it too.
+  ScannerGroup:
+    Type: AWS::AutoScaling::AutoScalingGroup
+    # The route lets it reach Guardara AI at first boot; TokenPolicy lets it read its token.
+    DependsOn: [DefaultRoute, SubnetRoutes, Subnet2Routes, TokenPolicy]
+    UpdatePolicy:
+      AutoScalingRollingUpdate: { MinInstancesInService: 0, MaxBatchSize: 1 }
     Properties:
-      ImageId: "{{resolve:ssm:/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64}}"
-      InstanceType: !Ref InstanceType
-      IamInstanceProfile: !Ref InstanceProfile
+      MinSize: "1"
+      MaxSize: "1"
+      DesiredCapacity: "1"
       LaunchTemplate:
         LaunchTemplateId: !Ref LaunchTemplate
         Version: !GetAtt LaunchTemplate.LatestVersionNumber
-      NetworkInterfaces:
-        - DeviceIndex: "0"
-          SubnetId: !Ref Subnet
-          GroupSet: [!Ref SecurityGroup]
-          AssociatePublicIpAddress: true
+      VPCZoneIdentifier: [!Ref Subnet, !Ref Subnet2]
+      HealthCheckType: EC2
+      HealthCheckGracePeriod: 300
       Tags:
-        - { Key: Name, Value: guardara-scanner-vm }
-        - { Key: CreatedBy, Value: guardara-scanner-vm }
+        - { Key: Name, Value: guardara-scanner-vm, PropagateAtLaunch: true }
+        - { Key: CreatedBy, Value: guardara-scanner-vm, PropagateAtLaunch: true }
+        - { Key: guardara-scanner-vm, Value: !Ref "AWS::StackName", PropagateAtLaunch: true }
 
 Outputs:
-  InstanceId:
-    Description: The scanner VM. Its setup log is /var/log/cloud-init-output.log; its service is guardara-scanner.
-    Value: !Ref Scanner
+  ScannerGroup:
+    Description: >-
+      The scanner VM's Auto Scaling group (one instance). The instance's setup log is
+      /var/log/cloud-init-output.log; its service is guardara-scanner.
+    Value: !Ref ScannerGroup
   Region:
     Description: The region whose instance disks it scans
     Value: !Ref AWS::Region

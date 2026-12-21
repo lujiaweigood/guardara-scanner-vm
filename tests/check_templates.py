@@ -121,6 +121,44 @@ for param, cond, policy, env in (
     check(pol is not None and not re.search(r"Action:.*(Put|Delete|Create|Update|Tag)", pol.group(1)), f"aws: {policy} is read only")
     check(f'- "{env}=\'"\n                - !Ref {param}' in aws, f"aws: {param} reaches setup.sh as {env}")
 
+
+def aws_resource(name: str) -> str:
+    """The resource's lines in the AWS template ("" when it isn't there)."""
+    m = re.search(rf"^  {name}:\n((?:    .*\n|\n)+?)(?=^  \S|^\S)", aws, re.M)
+    return m.group(1) if m else ""
+
+
+# Self-healing: one instance in an Auto Scaling group, which finds its token in the stack's secret.
+check("Type: AWS::EC2::Instance" not in aws, "aws: no bare EC2 instance (the Auto Scaling group runs it)")
+group = aws_resource("ScannerGroup")
+check("Type: AWS::AutoScaling::AutoScalingGroup" in group, "aws: ScannerGroup is an Auto Scaling group")
+for line in ('MinSize: "1"', 'MaxSize: "1"', 'DesiredCapacity: "1"', "HealthCheckType: EC2",
+             "Version: !GetAtt LaunchTemplate.LatestVersionNumber", "VPCZoneIdentifier: [!Ref Subnet, !Ref Subnet2]"):
+    check(line in group, f"aws: ScannerGroup has {line}")
+check("AutoScalingRollingUpdate: { MinInstancesInService: 0, MaxBatchSize: 1 }" in group,
+      "aws: a new launch template version (a new code) replaces the instance")
+check(re.search(r"DependsOn: \[[^\]]*TokenPolicy", group) is not None, "aws: the instance starts once it may read its token")
+check('{ Key: guardara-scanner-vm, Value: !Ref "AWS::StackName", PropagateAtLaunch: true }' in group,
+      "aws: the group tags its instance with the stack's name")
+template = aws_resource("LaunchTemplate")
+for line in ("ImageId:", "InstanceType: !Ref InstanceType", "IamInstanceProfile: { Arn: !GetAtt InstanceProfile.Arn }", "Groups: [!Ref SecurityGroup]"):
+    check(line in template, f"aws: the launch template has {line}")
+secret = aws_resource("TokenSecret")
+check("Type: AWS::SecretsManager::Secret" in secret and "SecretString: none" in secret, "aws: TokenSecret starts with a placeholder")
+token_policy = aws_resource("TokenPolicy")
+check("Action: [secretsmanager:GetSecretValue, secretsmanager:PutSecretValue]" in token_policy
+      and "Resource: !Ref TokenSecret" in token_policy and token_policy.count("Action:") == 1,
+      "aws: the VM reads and writes its own token secret, nothing else")
+check('- "GUARDARA_TOKEN_SECRET=\'"\n                - !Ref TokenSecret' in aws, "aws: TokenSecret reaches setup.sh as GUARDARA_TOKEN_SECRET")
+attach = re.search(r"- Sid: ToTheScannerOnly\n((?:            .*\n)+)", aws)
+check(attach is not None and 'Condition: { StringEquals: { "aws:ResourceTag/guardara-scanner-vm": !Ref "AWS::StackName" } }' in attach.group(1),
+      "aws: scan volumes attach only to the instance the group tags")
+tag_on_create = re.search(r"- Sid: TagOnCreateOnly\n((?:            .*\n)+)", aws)
+check(aws.count("ec2:CreateTags") == 1 and tag_on_create is not None
+      and '"ec2:CreateAction": [CreateSnapshot, CreateVolume]' in tag_on_create.group(1)
+      and "instance/" not in tag_on_create.group(1),
+      "aws: the VM tags only the snapshots and volumes it creates (so it can't tag an instance as the scanner)")
+
 # Google Cloud
 gcp = DIST / "guardara-scanner-vm-gcp"
 check((gcp / "setup.sh").read_text() == (ROOT / "scanner/setup.sh").read_text(), "gcp: setup.sh beside the module")
