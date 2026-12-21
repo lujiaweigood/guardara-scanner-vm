@@ -5,13 +5,15 @@ Description: >-
   snapshots here with its own instance role, and sends Guardara AI the results only. Optionally it
   also samples this region's S3 buckets and scans its ECR images and Lambda packages, in place. It
   runs in a VPC of its own with no inbound access, in an Auto Scaling group of one that replaces it
-  if it fails. Register it with a one-time code from the account's page in Guardara AI.
+  if it fails. With GuardaraRoleName it runs only while it has scans to do: Guardara AI starts it
+  through that role, and it stops itself. Register it with a one-time code from the account's page
+  in Guardara AI.
 
 Metadata:
   AWS::CloudFormation::Interface:
     ParameterGroups:
       - Label: { default: Guardara AI }
-        Parameters: [RegistrationCode, GuardaraUrl]
+        Parameters: [RegistrationCode, GuardaraUrl, GuardaraRoleName]
       - Label: { default: The scanner VM }
         Parameters: [InstanceType]
       - Label: { default: "Optional scans (S3 and ECR), in place" }
@@ -33,6 +35,16 @@ Parameters:
     AllowedPattern: "^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?$"
     ConstraintDescription: an https:// address with no path
     Description: Guardara AI's address
+  GuardaraRoleName:
+    Type: String
+    Default: ""
+    AllowedPattern: "^[A-Za-z0-9+=,.@_-]{0,64}$"
+    ConstraintDescription: the name of a role in this account, or nothing
+    Description: >-
+      The role this account gave Guardara AI (GuardaraComplianceScanRole unless you named it).
+      With it, the VM runs only while it has scans to do: that role may start it (set its Auto
+      Scaling group to one instance or none, and nothing else), and the VM stops itself when it
+      has nothing left to scan. Empty: the VM keeps running.
   InstanceType:
     Type: String
     Default: t3.medium
@@ -58,6 +70,7 @@ Parameters:
 Conditions:
   DataScans: !Equals [!Ref ScanData, "true"]
   ImageScans: !Equals [!Ref ScanImages, "true"]
+  OnDemand: !Not [!Equals [!Ref GuardaraRoleName, ""]]
 
 Resources:
   # A network of its own: one public subnet, so the scanner touches none of the account's
@@ -350,6 +363,41 @@ Resources:
             Resource: "*"
             Condition: { StringEquals: { "kms:ViaService": !Sub "ecr.${AWS::Region}.amazonaws.com" } }
 
+  # On demand (GuardaraRoleName): Guardara AI starts the VM through the account's role when one of
+  # its scans is queued, and stops it if it runs too long. The role may set the size of this stack's
+  # group only (its ARN and the tag the group carries), to none or one instance (MaxSize). The name
+  # is the stack's ID, so VMs in other regions can give the same role theirs.
+  WakePolicy:
+    Type: AWS::IAM::Policy
+    Condition: OnDemand
+    Properties:
+      PolicyName: !Join ["-", [GuardaraScannerVmWake, !Select [2, !Split ["/", !Ref "AWS::StackId"]]]]
+      Roles: [!Ref GuardaraRoleName]
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: StartAndStopThisScannerVm
+            Effect: Allow
+            Action: autoscaling:SetDesiredCapacity
+            Resource: !Sub "arn:${AWS::Partition}:autoscaling:${AWS::Region}:${AWS::AccountId}:autoScalingGroup:*:autoScalingGroupName/${ScannerGroup}"
+            Condition: { StringEquals: { "aws:ResourceTag/guardara-scanner-vm": !Ref "AWS::StackName" } }
+  # On demand: when Guardara AI lets it sleep, the VM ends its own instance and lowers its group to
+  # none; at its time limit it ends its instance for a fresh one. Its own group only.
+  SleepPolicy:
+    Type: AWS::IAM::Policy
+    Condition: OnDemand
+    Properties:
+      PolicyName: GuardaraScannerVmSleep
+      Roles: [!Ref InstanceRole]
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: EndItsOwnInstance
+            Effect: Allow
+            Action: autoscaling:TerminateInstanceInAutoScalingGroup
+            Resource: !Sub "arn:${AWS::Partition}:autoscaling:${AWS::Region}:${AWS::AccountId}:autoScalingGroup:*:autoScalingGroupName/${ScannerGroup}"
+            Condition: { StringEquals: { "aws:ResourceTag/guardara-scanner-vm": !Ref "AWS::StackName" } }
+
   # The instance's settings and first-boot setup. They sit in the launch template, so deploying
   # with a new registration code (Replace it in Guardara AI) replaces the instance.
   LaunchTemplate:
@@ -386,11 +434,16 @@ Resources:
                 - "GUARDARA_TOKEN_SECRET='"
                 - !Ref TokenSecret
                 - "'\n"
+                - "GUARDARA_ON_DEMAND='"
+                - !If [OnDemand, "true", "false"]
+                - "'\n"
                 - |
                   #@include scanner/setup.sh
   # One instance at a time, in either subnet. EC2 health checks: the group replaces the instance when
   # it stops, is terminated or fails its status checks, and the new one finds its token in
   # TokenSecret. A new launch template version (a new code, instance type or image) replaces it too.
+  # On demand the group may have none: it starts with one, which registers, and then runs only
+  # while Guardara AI has scans for it.
   ScannerGroup:
     Type: AWS::AutoScaling::AutoScalingGroup
     # The route lets it reach Guardara AI at first boot; TokenPolicy lets it read its token.
@@ -398,7 +451,7 @@ Resources:
     UpdatePolicy:
       AutoScalingRollingUpdate: { MinInstancesInService: 0, MaxBatchSize: 1 }
     Properties:
-      MinSize: "1"
+      MinSize: !If [OnDemand, "0", "1"]
       MaxSize: "1"
       DesiredCapacity: "1"
       LaunchTemplate:
@@ -421,3 +474,6 @@ Outputs:
   Region:
     Description: The region whose instance disks it scans
     Value: !Ref AWS::Region
+  OnDemand:
+    Description: Whether the VM runs only while it has scans to do (GuardaraRoleName)
+    Value: !If [OnDemand, "true", "false"]
