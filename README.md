@@ -214,6 +214,10 @@ cfn-lint dist/aws-scanner-vm.yaml
 (cd dist/guardara-scanner-vm-gcp && terraform init -backend=false && terraform validate)
 ```
 
+EC2 user data holds 16 KB, so the AWS template gets `setup.sh` without its comment lines (the
+scripts it writes keep theirs); `tests/check_templates.py` checks that nothing else differs and runs
+the setup tests on that copy too.
+
 CI runs all of these. To publish a release, push a tag (`git tag v1.2.3 && git push origin v1.2.3`)
 or publish a release with a new `v*` tag on GitHub's Releases page; either way the release workflow
 checks the templates and attaches them. The manual steps above download the latest release, so the

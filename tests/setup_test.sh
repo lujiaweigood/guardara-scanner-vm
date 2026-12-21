@@ -9,7 +9,8 @@
 set -uo pipefail
 
 HERE=$(cd "$(dirname "$0")" && pwd)
-SETUP="$HERE/../scanner/setup.sh"
+# tests/check_templates.py runs them again on the AWS template's copy (setup.sh without comments).
+SETUP="${GUARDARA_SETUP_SCRIPT:-$HERE/../scanner/setup.sh}"
 CODE=gsv_TESTtestTESTtestTESTtestTESTtest
 CODE2=gsv_NEWcodeNEWcodeNEWcodeNEWcode0000
 TOKEN=gas_tokenTOKENtokenTOKENtokenTOKENxy
@@ -59,6 +60,10 @@ case "$url" in
       *) printf '{"error":"refused for the test"}' | emit ;;
     esac
     printf '%s' "$status" ;;
+  */api/scanner/instance)
+    for h in "${headers[@]}"; do [ "${h#@}" != "$h" ] && cat "${h#@}" >>"$F/instance-headers.log"; done
+    cp "${data#@}" "$F/instance-body"
+    printf '%s' "$(cat "$F/instance-status" 2>/dev/null || echo 200)" ;;
   */api/downloads/node/latest/*)
     name="${url##*/}"
     for h in "${headers[@]}"; do [ "${h#@}" != "$h" ] && cat "${h#@}" >>"$F/download-headers.log"; done
@@ -366,6 +371,19 @@ check '[ "$(mode "$T/root/etc/guardara/scanner-token")" = 600 ]'
 check 'has "$T/out" "this instance replaced one that registered"'
 check '! has "$T/out" "$TOKEN" && ! has "$T/fake/argv.log" "$TOKEN"'
 check 'has "$T/fake/systemctl.log" "start guardara-scanner.service"'
+check 'python3 -c "import json,sys; assert json.load(open(sys.argv[1])) == {\"instance\": \"i-0abc\"}" "$T/fake/instance-body"' # tells Guardara AI
+check 'has "$T/fake/instance-headers.log" "Authorization: Bearer $TOKEN"'
+check 'has "$T/out" "told Guardara AI it now runs on i-0abc"'
+check '[ -z "$(ls "$T"/root/etc/guardara | grep -v -e scanner -e registration-code)" ]' # no auth file left behind
+name="a replacement still starts when Guardara AI can't take its new instance"
+new_instance
+rm -f "$T/fake/instance-body"
+echo 404 >"$T/fake/instance-status"
+TOKEN_SECRET="$SECRET_ARN" run_setup aws "$CODE"
+check '[ $rc -eq 0 ] && [ -e "$T/fake/instance-body" ]'
+check 'has "$T/out" "could not tell Guardara AI it now runs on i-0abc (HTTP 404)"'
+check 'has "$T/fake/systemctl.log" "start guardara-scanner.service"'
+rm -f "$T/fake/instance-status"
 name="a new code (Replace it) registers and keeps the new token"
 new_instance
 : >"$T/fake/statuses"

@@ -8,9 +8,12 @@ new code. Run tools/render.py first.
 """
 
 import json
+import os
 import pathlib
 import re
+import subprocess
 import sys
+import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 DIST = ROOT / "dist"
@@ -158,6 +161,33 @@ check(aws.count("ec2:CreateTags") == 1 and tag_on_create is not None
       and '"ec2:CreateAction": [CreateSnapshot, CreateVolume]' in tag_on_create.group(1)
       and "instance/" not in tag_on_create.group(1),
       "aws: the VM tags only the snapshots and volumes it creates (so it can't tag an instance as the scanner)")
+
+# The user data is setup.sh without its comment lines (tools/render.py: EC2 allows 16 KB), and
+# nothing else: every line it keeps is setup.sh's, in order, and the setup tests pass on it too.
+lines = aws.splitlines()
+starts = [i for i, line in enumerate(lines) if line.strip() == "- |"]
+check(len(starts) == 1, "aws: one literal block (setup.sh) in the user data")
+user_data = []
+if starts:
+    indent = len(lines[starts[0] + 1]) - len(lines[starts[0] + 1].lstrip())
+    for line in lines[starts[0] + 1 :]:
+        if line and len(line) - len(line.lstrip()) < indent:
+            break
+        user_data.append(line[indent:])
+kept, dropped = 0, []
+for line in SETUP.splitlines():
+    if kept < len(user_data) and user_data[kept] == line:
+        kept += 1
+    else:
+        dropped.append(line)
+check(kept == len(user_data) and all(line.lstrip().startswith("#") for line in dropped), "aws: the user data is setup.sh less comment lines only")
+check(user_data.count("#!/bin/sh") == SETUP.splitlines().count("#!/bin/sh") > 0, "aws: the scripts setup.sh writes keep their #! lines")
+with tempfile.TemporaryDirectory() as tmp:
+    script = pathlib.Path(tmp) / "user-data.sh"
+    script.write_text("#!/bin/bash\n" + "\n".join(user_data) + "\n")
+    check(subprocess.run(["bash", "-n", str(script)]).returncode == 0, "aws: the user data parses (bash -n)")
+    tests = subprocess.run([str(ROOT / "tests/setup_test.sh")], env={**os.environ, "GUARDARA_SETUP_SCRIPT": str(script)}, capture_output=True, text=True)
+    check(tests.returncode == 0, "aws: the setup tests pass on the user data: " + tests.stdout[-600:])
 
 # Google Cloud
 gcp = DIST / "guardara-scanner-vm-gcp"

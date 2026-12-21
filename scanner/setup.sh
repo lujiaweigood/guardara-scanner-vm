@@ -193,6 +193,22 @@ keep() {
   rm -f "$WORK/keep"
 }
 
+# Tells Guardara AI the instance it now runs on, after it took the kept token: the account's page
+# shows the instance that registered until then. If that fails, the VM still works.
+moved() {
+  [ -n "$instance" ] || return 0
+  printf 'Authorization: Bearer %s\n' "$(cat "$TOKEN_FILE")" >"$WORK/auth"
+  INSTANCE="$instance" python3 -c 'import json, os; print(json.dumps({"instance": os.environ["INSTANCE"]}))' >"$WORK/moved"
+  local status
+  status=$(curl -sS --max-time 30 -o /dev/null -w '%{http_code}' -X POST -H @"$WORK/auth" \
+    -H "Content-Type: application/json" --data-binary @"$WORK/moved" "$url/api/scanner/instance") || status=000
+  rm -f "$WORK/auth" "$WORK/moved"
+  case "$status" in
+    2??) log "told Guardara AI it now runs on $instance" ;;
+    *) log "could not tell Guardara AI it now runs on $instance (HTTP $status); the account's page shows the instance that registered" ;;
+  esac
+}
+
 metadata
 # A code this VM hasn't used yet registers it (again: Replace it in Guardara AI hands out a new
 # code); without one, or with the code it already used, it keeps the token it has, or on AWS the
@@ -202,7 +218,7 @@ code_hash=""
 if [ -s "$TOKEN_FILE" ] && { [ -z "$code_hash" ] || [ "$code_hash" = "$(cat "$ETC/registration-code.sha256" 2>/dev/null)" ]; }; then
   log "already registered; keeping the token in $TOKEN_FILE"
 elif restore; then
-  :
+  moved
 else
   register
   echo "$code_hash" >"$ETC/registration-code.sha256"

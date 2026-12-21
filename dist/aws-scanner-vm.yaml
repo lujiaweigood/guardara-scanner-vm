@@ -388,36 +388,6 @@ Resources:
                 - !Ref TokenSecret
                 - "'\n"
                 - |
-                  # Guardara scanner VM: first-boot setup, the same on AWS, Azure and Google Cloud.
-                  #
-                  # Each cloud's template runs this as root once the VM is up, with three settings before it:
-                  #
-                  #   GUARDARA_CLOUD               aws, azure or gcp
-                  #   GUARDARA_URL                 Guardara AI's address, such as https://www.guardara.ai
-                  #   GUARDARA_REGISTRATION_CODE   the one-time gsv_ code from the account's page in Guardara AI
-                  #
-                  # and on AWS three optional ones, from the template's ScanData and ScanImages (off unless "true")
-                  # and its TokenSecret:
-                  #
-                  #   GUARDARA_SCAN_DATA           true: also sample this region's S3 buckets for sensitive data
-                  #   GUARDARA_SCAN_IMAGES         true: also scan this region's ECR images and Lambda packages
-                  #   GUARDARA_TOKEN_SECRET        the ARN of the stack's Secrets Manager secret that keeps the token
-                  #                                for an instance that replaces this one
-                  #
-                  # It reads where it runs from the cloud's metadata service (account, subscription or project,
-                  # region and instance), trades the code for the scanner's own token at Guardara AI
-                  # (POST /api/scanner/register), and keeps the token in a root-only file. Then it installs
-                  # Guardara Sensor from Guardara AI (checked against the release's SHA256SUMS), downloads the
-                  # vulnerability advisories, and runs `guardara-node hosted-scan` as the guardara-scanner service.
-                  # That service takes this account's disk scans (and on AWS, when they are on, its S3 and ECR
-                  # scans) in this region only, and reads them here with the VM's own permissions.
-                  #
-                  # Running it again is safe: with the same code (or none) it keeps the token it has, and a new code
-                  # registers the VM again. On AWS it also keeps the token in GUARDARA_TOKEN_SECRET, so an instance
-                  # that replaces this one (the template's Auto Scaling group starts one when it fails) takes the
-                  # token from there instead of the code, which works only once. It prints neither the code nor the
-                  # token. Logs: the cloud's setup log
-                  # (README.md), and `journalctl -u guardara-scanner -u guardara-scanner-update`.
                   set -euo pipefail
 
                   R="${GUARDARA_ROOT:-}" # tests only: install under this directory instead of /
@@ -443,7 +413,6 @@ Resources:
                   case "$cloud" in aws | azure | gcp) ;; *) fail "GUARDARA_CLOUD must be aws, azure or gcp" ;; esac
                   url="${url%/}"
                   [[ "$url" =~ ^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?$ ]] || fail "GUARDARA_URL must be Guardara AI's https:// address with no path"
-                  # S3 and ECR scans, AWS only: the template grants the VM read access to them only when they are on.
                   scan_data="${GUARDARA_SCAN_DATA:-false}"
                   scan_images="${GUARDARA_SCAN_IMAGES:-false}"
                   for v in "$scan_data" "$scan_images"; do
@@ -452,7 +421,6 @@ Resources:
                   if [ "$cloud" != aws ] && { [ "$scan_data" = true ] || [ "$scan_images" = true ]; }; then
                     fail "S3 and ECR scans run on AWS only"
                   fi
-                  # The token kept for a replacement instance, AWS only: the template's own secret.
                   token_secret="${GUARDARA_TOKEN_SECRET:-}"
                   if [ -n "$token_secret" ]; then
                     [ "$cloud" = aws ] || fail "GUARDARA_TOKEN_SECRET is for AWS only"
@@ -469,8 +437,6 @@ Resources:
                   for k in sys.argv[1:]: d = d[k]
                   print(d)' "$@"; }
 
-                  # Where this VM runs: account (AWS account, Azure subscription or Google Cloud project), region
-                  # and instance, from the cloud's metadata service.
                   metadata() {
                     local get=(curl -fsS --retry 5 --retry-connrefused --retry-delay 2 --max-time "$METADATA_TIMEOUT")
                     case "$cloud" in
@@ -503,8 +469,6 @@ Resources:
                     [ -n "$account" ] && [ -n "$region" ] || fail "the $cloud metadata service did not say where this VM runs"
                   }
 
-                  # Trades the registration code for the scanner's token. A refusal (a wrong, used or expired
-                  # code, or a VM in another account) stops here; a network error or a busy server is retried.
                   register() {
                     [[ "$code" =~ ^gsv_[A-Za-z0-9_-]{32}$ ]] ||
                       fail "GUARDARA_REGISTRATION_CODE is missing or malformed: make a registration code on the account's page in Guardara AI and deploy the scanner VM with it"
@@ -540,10 +504,6 @@ Resources:
                     fail "could not reach Guardara AI to register; deploy the scanner VM again with a new registration code"
                   }
 
-                  # The token the stack's secret keeps, as "<code's sha256> <token>" (the code it came from): this is
-                  # an instance that replaced one that registered. Not when the secret holds nothing yet, or a token
-                  # from another code (a new code registers). Reading is retried: the instance's permissions can take
-                  # a moment to reach a new instance.
                   restore() {
                     [ -n "$token_secret" ] || return 1
                     local attempt kept_hash="" kept_token=""
@@ -568,8 +528,6 @@ Resources:
                     return 1
                   }
 
-                  # Keeps the token in the stack's secret for a replacement instance. If that fails, this instance
-                  # still works; a replacement then needs a new code.
                   keep() {
                     [ -n "$token_secret" ] || return 0
                     printf '%s %s' "$code_hash" "$(cat "$TOKEN_FILE")" >"$WORK/keep"
@@ -582,26 +540,33 @@ Resources:
                     rm -f "$WORK/keep"
                   }
 
+                  moved() {
+                    [ -n "$instance" ] || return 0
+                    printf 'Authorization: Bearer %s\n' "$(cat "$TOKEN_FILE")" >"$WORK/auth"
+                    INSTANCE="$instance" python3 -c 'import json, os; print(json.dumps({"instance": os.environ["INSTANCE"]}))' >"$WORK/moved"
+                    local status
+                    status=$(curl -sS --max-time 30 -o /dev/null -w '%{http_code}' -X POST -H @"$WORK/auth" \
+                      -H "Content-Type: application/json" --data-binary @"$WORK/moved" "$url/api/scanner/instance") || status=000
+                    rm -f "$WORK/auth" "$WORK/moved"
+                    case "$status" in
+                      2??) log "told Guardara AI it now runs on $instance" ;;
+                      *) log "could not tell Guardara AI it now runs on $instance (HTTP $status); the account's page shows the instance that registered" ;;
+                    esac
+                  }
+
                   metadata
-                  # A code this VM hasn't used yet registers it (again: Replace it in Guardara AI hands out a new
-                  # code); without one, or with the code it already used, it keeps the token it has, or on AWS the
-                  # token its stack keeps.
                   code_hash=""
                   [ -z "$code" ] || code_hash=$(printf '%s' "$code" | sha256sum | cut -d' ' -f1)
                   if [ -s "$TOKEN_FILE" ] && { [ -z "$code_hash" ] || [ "$code_hash" = "$(cat "$ETC/registration-code.sha256" 2>/dev/null)" ]; }; then
                     log "already registered; keeping the token in $TOKEN_FILE"
                   elif restore; then
-                    :
+                    moved
                   else
                     register
                     echo "$code_hash" >"$ETC/registration-code.sha256"
                     keep
                   fi
 
-                  # What `guardara-node hosted-scan` reads. On AWS it scans the instances of its own account with
-                  # its instance role (and, when they are on, its S3 buckets and ECR images); on Azure and Google
-                  # Cloud, GUARDARA_HOSTED_DISK_IN_PLACE=1 has it scan its own subscription or project with its
-                  # managed identity or service account.
                   {
                     echo "# Guardara scanner VM settings (scanner/setup.sh). The token is in $TOKEN_FILE, not here."
                     echo "GUARDARA_URL=$url"
@@ -618,7 +583,6 @@ Resources:
                   } >"$ETC/scanner.env"
                   chmod 0644 "$ETC/scanner.env"
 
-                  # The service's entry point: reads the token from its root-only file when it starts.
                   cat >"$LIB/run.sh" <<'EOF'
                   #!/bin/sh
                   set -eu
@@ -628,8 +592,6 @@ Resources:
                   exec "$R/usr/local/bin/guardara-node" hosted-scan
                   EOF
 
-                  # Installs the latest Guardara Sensor package when it changed (checked against the release's
-                  # SHA256SUMS), refreshes the advisories once a day, and restarts the scanner when either changed.
                   cat >"$LIB/update.sh" <<'EOF'
                   #!/bin/sh
                   set -eu
@@ -713,7 +675,6 @@ Resources:
 
                   systemctl daemon-reload
                   systemctl enable guardara-scanner.service guardara-scanner-update.timer
-                  # The first install; if it fails (Guardara AI or the download not reachable yet), the timer tries again.
                   for attempt in 1 2 3 4 5; do
                     if "$LIB/update.sh"; then break; fi
                     log "install attempt $attempt failed; trying again in ${RETRY_SECONDS}s"
