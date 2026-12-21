@@ -36,7 +36,8 @@
 # (README.md), and `journalctl -u guardara-scanner -u guardara-scanner-update`.
 set -euo pipefail
 
-R="${GUARDARA_ROOT:-}" # tests only: install under this directory instead of /
+# GUARDARA_ROOT, tests only: install under this directory instead of /.
+R="${GUARDARA_ROOT:-}"
 ETC="$R/etc/guardara"
 LIB="$R/usr/local/lib/guardara"
 VAR="$R/var/lib/guardara"
@@ -113,8 +114,9 @@ metadata() {
       local base=http://metadata.google.internal/computeMetadata/v1 zone
       account=$("${get[@]}" -H "Metadata-Flavor: Google" "$base/project/project-id")
       zone=$("${get[@]}" -H "Metadata-Flavor: Google" "$base/instance/zone")
-      zone="${zone##*/}"     # projects/123/zones/us-central1-a -> us-central1-a
-      region="${zone%-*}"    # us-central1-a -> us-central1
+      # projects/123/zones/us-central1-a -> us-central1-a -> us-central1
+      zone="${zone##*/}"
+      region="${zone%-*}"
       instance=$("${get[@]}" -H "Metadata-Flavor: Google" "$base/instance/name")
       ;;
   esac
@@ -125,15 +127,15 @@ metadata() {
 
 # Trades the registration code for the scanner's token. A refusal (a wrong, used or expired
 # code, or a VM in another account) stops here; a network error or a busy server is retried.
+# Each try names this VM's registration attempt (a random ID kept on disk until it registers):
+# when Guardara AI used the code but its reply never arrived, the same attempt may register again
+# for 15 minutes, and gets a new token.
 register() {
   [[ "$code" =~ ^gsv_[A-Za-z0-9_-]{32}$ ]] ||
     fail "GUARDARA_REGISTRATION_CODE is missing or malformed: make a registration code on the account's page in Guardara AI and deploy the scanner VM with it"
-  CODE="$code" CLOUD="$cloud" ACCOUNT="$account" REGION="$region" INSTANCE="$instance" python3 -c '
-import json, os
-body = {k.lower(): os.environ[k] for k in ("CODE", "CLOUD", "ACCOUNT", "REGION")}
-if os.environ["INSTANCE"]:
-    body["instance"] = os.environ["INSTANCE"]
-print(json.dumps(body))' | mode >"$WORK/body"
+  local a="$ETC/registration-attempt"
+  [ -s "$a" ] || head -c 18 /dev/urandom | base64 | tr '+/' '-_' >"$a"
+  CODE="$code" ATTEMPT="$(cat "$a")" body cloud="$cloud" account="$account" region="$region" >"$WORK/body"
   code=""
   local attempt status
   for attempt in $(seq 1 60); do
@@ -143,7 +145,7 @@ print(json.dumps(body))' | mode >"$WORK/body"
       200)
         if grep -Eqx 'gas_[A-Za-z0-9_-]{32}' "$WORK/reply"; then
           install -m 0600 "$WORK/reply" "$TOKEN_FILE"
-          rm -f "$WORK/body" "$WORK/reply"
+          rm -f "$WORK/body" "$WORK/reply" "$a"
           log "registered with Guardara AI ($cloud $account, $region)"
           return 0
         fi
@@ -164,12 +166,12 @@ print(json.dumps(body))' | mode >"$WORK/body"
 # an instance that replaced one that registered. Not when the secret holds nothing yet, or a token
 # from another code (a new code registers). Reading is retried: the instance's permissions can take
 # a moment to reach a new instance.
+kept() { aws secretsmanager get-secret-value --region "$region" --secret-id "$token_secret" --query SecretString --output text; }
 restore() {
   [ -n "$token_secret" ] || return 1
   local attempt kept_hash="" kept_token=""
   for attempt in 1 2 3 4 5 6; do
-    if aws secretsmanager get-secret-value --region "$region" --secret-id "$token_secret" \
-      --query SecretString --output text >"$WORK/kept" 2>"$WORK/kept.err"; then
+    if kept >"$WORK/kept" 2>"$WORK/kept.err"; then
       read -r kept_hash kept_token <"$WORK/kept" || true
       rm -f "$WORK/kept"
       [[ "$kept_token" =~ ^gas_[A-Za-z0-9_-]{32}$ ]] || return 1
@@ -188,18 +190,26 @@ restore() {
   return 1
 }
 
-# Keeps the token in the stack's secret for a replacement instance. If that fails, this instance
-# still works; a replacement then needs a new code.
+# Keeps the token in the stack's secret for a replacement instance, and reads it back to be sure:
+# the code is used up, so a replacement can only take the token from there. Tried six times, a
+# little longer apart each time (the instance's permissions can take a moment to reach it). If it
+# still fails, this instance works; a replacement then needs a new code.
 keep() {
   [ -n "$token_secret" ] || return 0
   printf '%s %s' "$code_hash" "$(cat "$TOKEN_FILE")" >"$WORK/keep"
-  if aws secretsmanager put-secret-value --region "$region" --secret-id "$token_secret" \
-    --secret-string "file://$WORK/keep" >/dev/null 2>"$WORK/keep.err"; then
-    log "kept the token in this VM's stack (Secrets Manager), for an instance that replaces this one"
-  else
-    log "could not keep the token in this VM's stack ($(head -c 300 "$WORK/keep.err" | tr '\n' ' ')); if this instance is replaced, deploy the scanner VM again with a new code"
-  fi
+  local attempt
+  for attempt in 1 2 3 4 5 6; do
+    if aws secretsmanager put-secret-value --region "$region" --secret-id "$token_secret" \
+      --secret-string "file://$WORK/keep" >/dev/null 2>"$WORK/keep.err" &&
+      [ "$(kept 2>"$WORK/keep.err")" = "$(cat "$WORK/keep")" ]; then
+      rm -f "$WORK/keep"
+      log "kept the token in this VM's stack (Secrets Manager), for an instance that replaces this one"
+      return 0
+    fi
+    sleep $((RETRY_SECONDS * attempt))
+  done
   rm -f "$WORK/keep"
+  log "WARNING: could not keep the token in this VM's stack ($(head -c 300 "$WORK/keep.err" | tr '\n' ' ')); if this instance is replaced, deploy the scanner VM again with a new code"
 }
 
 # Tells Guardara AI the instance it now runs on, after it took the kept token: the account's page
@@ -207,7 +217,7 @@ keep() {
 moved() {
   [ -n "$instance" ] || return 0
   printf 'Authorization: Bearer %s\n' "$(cat "$TOKEN_FILE")" >"$WORK/auth"
-  INSTANCE="$instance" python3 -c 'import json, os; print(json.dumps({"instance": os.environ["INSTANCE"]}))' | mode >"$WORK/moved"
+  body >"$WORK/moved"
   local status
   status=$(curl -sS --max-time 30 -o /dev/null -w '%{http_code}' -X POST -H @"$WORK/auth" \
     -H "Content-Type: application/json" --data-binary @"$WORK/moved" "$url/api/scanner/instance") || status=000
@@ -239,17 +249,19 @@ scaling_group() {
   group="" on_demand=false
 }
 
-# Adds how the VM runs to a request body for Guardara AI (register, instance): on demand in its
-# group, or kept running. A VM that doesn't say (Azure, Google Cloud) keeps running.
-mode() {
-  ON_DEMAND="$on_demand" GROUP="$group" python3 -c '
+# A request body for Guardara AI (register, instance): the given name=value pairs, the instance,
+# and how the VM runs (on demand in its group, or kept running; a VM that doesn't say, on Azure
+# and Google Cloud, keeps running), leaving out what is empty. CODE and ATTEMPT come from the
+# environment, never the command line.
+body() {
+  python3 -c '
 import json, os, sys
-body = json.load(sys.stdin)
-if os.environ["ON_DEMAND"]:
-    body["onDemand"] = os.environ["ON_DEMAND"] == "true"
-if os.environ["GROUP"]:
-    body["group"] = os.environ["GROUP"]
-print(json.dumps(body))'
+b = dict(a.split("=", 1) for a in sys.argv[1:])
+b.update((k.lower(), os.environ.get(k, "")) for k in ("CODE", "ATTEMPT"))
+b = {k: v for k, v in b.items() if v}
+if "onDemand" in b:
+    b["onDemand"] = b["onDemand"] == "true"
+print(json.dumps(b))' "$@" instance="$instance" onDemand="$on_demand" group="$group"
 }
 
 metadata
@@ -274,33 +286,39 @@ fi
 # its instance role (and, when they are on, its S3 buckets and ECR images); on Azure and Google
 # Cloud, GUARDARA_HOSTED_DISK_IN_PLACE=1 has it scan its own subscription or project with its
 # managed identity or service account.
-{
-  echo "# Guardara scanner VM settings (scanner/setup.sh). The token is in $TOKEN_FILE, not here."
-  echo "GUARDARA_URL=$url"
-  echo "GUARDARA_SCANNER_API_URL=$url/api/scanner"
-  if [ "$cloud" = aws ]; then echo "AWS_REGION=$region"; else echo "GUARDARA_HOSTED_DISK_IN_PLACE=1"; fi
-  echo "GUARDARA_HOSTED_REGION=$region"
-  echo "GUARDARA_HOSTED_CONFIG=0"
-  echo "GUARDARA_HOSTED_DISKS=1"
-  echo "GUARDARA_HOSTED_DISK_CLOUD=$cloud"
-  if [ "$scan_data" = true ]; then echo "GUARDARA_HOSTED_DATA=1"; else echo "GUARDARA_HOSTED_DATA=0"; fi
-  if [ "$scan_images" = true ]; then echo "GUARDARA_HOSTED_IMAGES=1"; else echo "GUARDARA_HOSTED_IMAGES=0"; fi
-  echo "GUARDARA_OSV_DIR=/var/lib/guardara/osv"
-  echo "HOSTED_SCAN_POLL_SECONDS=60"
-  if [ "$on_demand" = true ]; then
-    echo "HOSTED_SCAN_UNTIL_IDLE_SECONDS=180"
-    echo "HOSTED_SCAN_RUN_LIMIT_SECONDS=7200"
-    echo "GUARDARA_INSTANCE=$instance"
-    echo "GUARDARA_SCAN_DEPLOYMENT=$group"
-  fi
-} >"$ETC/scanner.env"
+place="GUARDARA_HOSTED_DISK_IN_PLACE=1" data=0 images=0
+[ "$cloud" != aws ] || place="AWS_REGION=$region"
+[ "$scan_data" != true ] || data=1
+[ "$scan_images" != true ] || images=1
+cat >"$ETC/scanner.env" <<EOF
+# Guardara scanner VM settings (scanner/setup.sh). The token is in $TOKEN_FILE, not here.
+GUARDARA_URL=$url
+GUARDARA_SCANNER_API_URL=$url/api/scanner
+$place
+GUARDARA_HOSTED_REGION=$region
+GUARDARA_HOSTED_CONFIG=0
+GUARDARA_HOSTED_DISKS=1
+GUARDARA_HOSTED_DISK_CLOUD=$cloud
+GUARDARA_HOSTED_DATA=$data
+GUARDARA_HOSTED_IMAGES=$images
+GUARDARA_OSV_DIR=/var/lib/guardara/osv
+HOSTED_SCAN_POLL_SECONDS=60
+EOF
+[ "$on_demand" != true ] || cat >>"$ETC/scanner.env" <<EOF
+HOSTED_SCAN_UNTIL_IDLE_SECONDS=180
+HOSTED_SCAN_RUN_LIMIT_SECONDS=7200
+GUARDARA_INSTANCE=$instance
+GUARDARA_SCAN_DEPLOYMENT=$group
+EOF
 chmod 0644 "$ETC/scanner.env"
 
 # The service's entry point: reads the token from its root-only file when it starts. On demand,
 # hosted-scan asks Guardara AI to sleep once it has had nothing to scan for 3 minutes, and at its
 # time limit (2 hours from boot, so a restart for a new release doesn't start the count again) it
-# takes no new job, finishes its scan and asks again. When Guardara AI lets it, it exits with
-# status 3 and sleep.sh ends the instance.
+# takes no new job, finishes its scan and asks again. Started again past its limit, it gets 0 (a
+# Guardara Sensor from before 0 was allowed exits, and the service tries again until the limit
+# timer ends the instance): it takes no job at all and asks at once. When Guardara AI
+# lets it, it exits with status 3 and sleep.sh ends the instance.
 cat >"$LIB/run.sh" <<'EOF'
 #!/bin/sh
 set -eu
@@ -310,7 +328,7 @@ export GUARDARA_SCANNER_TOKEN
 [ -n "${HOSTED_SCAN_RUN_LIMIT_SECONDS:-}" ] || exec "$R/usr/local/bin/guardara-node" hosted-scan
 read -r up _ <"${GUARDARA_UPTIME:-/proc/uptime}"
 left=$((HOSTED_SCAN_RUN_LIMIT_SECONDS - ${up%%.*}))
-[ "$left" -ge 600 ] || left=600
+[ "$left" -gt 0 ] || left=0
 HOSTED_SCAN_RUN_LIMIT_SECONDS=$left
 export HOSTED_SCAN_RUN_LIMIT_SECONDS
 status=0
@@ -328,7 +346,6 @@ cat >"$LIB/sleep.sh" <<'EOF'
 #!/bin/sh
 set -eu
 R="${GUARDARA_ROOT:-}"
-# shellcheck source=/dev/null
 . "$R/etc/guardara/scanner.env"
 case "${1:-}" in
   sleep) ;;
@@ -344,33 +361,50 @@ fi
 [ "$1" = limit ] || sleep "${GUARDARA_SLEEP_WAIT:-600}"
 EOF
 
-# Installs the latest Guardara Sensor package when it changed (checked against the release's
-# SHA256SUMS), refreshes the advisories once a day, and restarts the scanner when either changed.
+# Installs the latest Guardara Sensor package when it changed, refreshes the advisories once a day,
+# and restarts the scanner when either changed. It reads which release is the latest, then takes
+# everything from that one release: its SHA256SUMS, which must carry Guardara's Ed25519 release
+# signature (SHA256SUMS.sig, over "guardara-release-signature-v1", the version and SHA256SUMS:
+# guardara-standalone internal/release), and the package SHA256SUMS names. A release older than
+# the one installed is not installed. Whatever fails, the installed scanner keeps running. The key
+# is the one guardara-standalone's internal/release/keys.go trusts; a new key needs a new template.
+# curl sends the header to Guardara AI only, not to the download it redirects to.
 cat >"$LIB/update.sh" <<'EOF'
 #!/bin/sh
 set -eu
 R="${GUARDARA_ROOT:-}"
-# shellcheck source=/dev/null
 . "$R/etc/guardara/scanner.env"
 case "$(uname -m)" in aarch64 | arm64) ARCH=arm64 ;; *) ARCH=x64 ;; esac
 umask 077
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
 printf 'Authorization: Bearer %s\n' "$(cat "$R/etc/guardara/scanner-token")" >"$WORK/auth"
-# curl sends the header to Guardara AI only, not to the download it redirects to.
-get() { curl -fsSL --retry 3 --retry-delay 10 -H @"$WORK/auth" -o "$2" "$GUARDARA_URL/api/downloads/node/latest/$1"; }
+get() { curl -fsSL --retry 3 --retry-delay 10 -H @"$WORK/auth" -o "$WORK/$2" "$GUARDARA_URL/api/downloads/node/$1/$2"; }
 changed=0
-get SHA256SUMS "$WORK/SHA256SUMS"
+get latest SHA256SUMS
 PKG=$(awk '{print $2}' "$WORK/SHA256SUMS" | sed 's/^[*]//' | grep -E "^guardara-node-v[0-9][^ ]*-linux-${ARCH}[.]tar[.]gz$" | head -n 1)
 [ -n "$PKG" ] || { echo "guardara-scanner: no $ARCH package in the latest release" >&2; exit 1; }
+VER=${PKG#guardara-node-}
+VER=${VER%-linux-*}
+get "$VER" SHA256SUMS
 SUM=$(grep " [*]\{0,1\}$PKG$" "$WORK/SHA256SUMS")
-if [ ! -x "$R/usr/local/bin/guardara-node" ] || [ "$(cat "$R/var/lib/guardara/package" 2>/dev/null)" != "$SUM" ]; then
-  get "$PKG" "$WORK/$PKG"
+OLD=$(cat "$R/var/lib/guardara/version" 2>/dev/null || echo v0)
+if [ -x "$R/usr/local/bin/guardara-node" ] && [ "$(cat "$R/var/lib/guardara/package" 2>/dev/null)" = "$SUM" ]; then :
+elif [ "$(printf '%s\n' "$OLD" "$VER" | sort -V | tail -n 1)" != "$VER" ]; then
+  echo "guardara-scanner: kept $OLD; the latest release, $VER, is older" >&2
+else
+  get "$VER" SHA256SUMS.sig
+  sed -n 's/.*"signature": "\(.*\)".*/\1/p' "$WORK/SHA256SUMS.sig" | base64 -d >"$WORK/sig"
+  printf 'guardara-release-signature-v1\n%s\n' "$VER" | cat - "$WORK/SHA256SUMS" >"$WORK/msg"
+  echo MCowBQYDK2VwAyEACRD3lhVbdgPCUo1K65U/yzXBc6y8aRJHEgN5OX344jY= | base64 -d >"$WORK/key"
+  openssl pkeyutl -verify -pubin -keyform DER -inkey "$WORK/key" -rawin -in "$WORK/msg" -sigfile "$WORK/sig"
+  get "$VER" "$PKG"
   (cd "$WORK" && echo "$SUM" | sha256sum -c -)
   tar -xzf "$WORK/$PKG" -C "$WORK"
   install -d -m 0755 "$R/usr/local/bin"
   install -m 0755 "$WORK/$(basename "$PKG" .tar.gz)/guardara-node" "$R/usr/local/bin/guardara-node"
   echo "$SUM" >"$R/var/lib/guardara/package"
+  echo "$VER" >"$R/var/lib/guardara/version"
   echo "guardara-scanner: installed $PKG"
   changed=1
 fi

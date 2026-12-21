@@ -67,10 +67,10 @@ it scans. Each template lets you pick a bigger size.
    remove the VM later. Cloud Shell keeps your home directory.
 
 3. When the VM first starts it reads where it runs from the cloud's metadata service, trades the
-   code for its own scanner token at Guardara AI, installs Guardara Sensor (checked against the
-   release's `SHA256SUMS`), downloads the vulnerability advisories and starts. This takes a few
-   minutes. The account's page then shows **Scanner VM in &lt;region&gt;**, and the account's disk
-   scans run on it.
+   code for its own scanner token at Guardara AI, installs Guardara Sensor (the release's
+   `SHA256SUMS` must carry Guardara's release signature, and the package must match it), downloads
+   the vulnerability advisories and starts. This takes a few minutes. The account's page then
+   shows **Scanner VM in &lt;region&gt;**, and the account's disk scans run on it.
 
 The registration works only from the account it was made for: a VM in another account, subscription
 or project is refused, and the code stays usable for the right one.
@@ -104,12 +104,13 @@ you named it otherwise; the page's command adds it), the VM runs only while it h
   (`terminate-instance-in-auto-scaling-group --should-decrement-desired-capacity`, its own group
   only). Its instance and disk are deleted.
 - **Time limits.** Two hours after it starts it takes no new scan, finishes the one it has and
-  stops; Guardara AI starts a fresh instance for anything still queued. If it can't reach Guardara
-  AI then, it takes no new scan and keeps asking. At 3 hours 15 minutes a timer
-  (`guardara-scanner-limit.timer`) stops the scanner, which hands back its scan and deletes what
-  the scan made, then ends the instance and lowers its group to none. Guardara AI itself sets the
-  group to none once the VM's instance has run 3 hours 30 minutes, even if the instance failed to
-  end itself.
+  stops; Guardara AI starts a fresh instance for anything still queued. The two hours count from
+  the instance's start, so a scanner restarted later (for a new Guardara Sensor) gets no more. If
+  it can't reach Guardara AI then, it takes no new scan and keeps asking. At 3 hours 15 minutes a
+  timer (`guardara-scanner-limit.timer`) stops the scanner, which hands back its scan and deletes
+  what the scan made, then ends the instance and lowers its group to none. Guardara AI itself sets
+  the group to none once the VM's instance has run 3 hours 30 minutes, even if the instance failed
+  to end itself.
 - **If something goes wrong.** Guardara AI sets the group to one instance again every 5 minutes
   until the VM says it is running. If it hasn't after 30 minutes (an instance that can't launch, or
   can't reach Guardara AI), Guardara AI sets the group back to none and tries again later. After
@@ -160,9 +161,11 @@ vulnerability advisory sources, and to the cloud's own APIs.
 - **AWS**: the instance runs in an Auto Scaling group of one, in either of two Availability Zones.
   When it stops, is terminated or fails its EC2 status checks, the group starts a new instance in
   its place. The code works only once, so when the VM registers it keeps its scanner token in the
-  stack's Secrets Manager secret (`TokenSecret`). A new instance takes the token from there and
-  carries on, with no new code. Only the VM and your account's administrators can read the secret,
-  and it is deleted with the stack.
+  stack's Secrets Manager secret (`TokenSecret`), and reads it back to be sure. A new instance takes
+  the token from there and carries on, with no new code. If the VM could not keep it (it tries for
+  about 10 minutes), its setup log says so with a `WARNING`: it works, but if its instance is
+  replaced, deploy again with a new code. Only the VM and your account's administrators can read
+  the secret, and it is deleted with the stack.
 - **Azure** restarts the VM on healthy hardware when its host fails, and **Google Cloud** restarts
   it (Compute Engine's automatic restart). Either way it keeps its disk, and the token on it.
 
@@ -238,8 +241,10 @@ never prints the code or the token.
 | Azure | the `guardara-setup` extension's status in the portal, `/var/log/azure/custom-script/handler.log` | the same `journalctl` command |
 | Google Cloud | `journalctl -u google-startup-scripts`, or the serial port output | the same `journalctl` command |
 
-A used or expired code can't be retried: make a new one and deploy again. Guardara Sensor updates
-itself every 6 hours (`guardara-scanner-update.timer`) and refreshes the advisories daily.
+A used or expired code can't be retried: make a new one and deploy again. (A VM whose registration
+went through but whose reply was lost, a dropped connection, may register again with the same code
+for 15 minutes.) Guardara Sensor updates itself every 6 hours (`guardara-scanner-update.timer`),
+only to a newer release signed by Guardara, and refreshes the advisories daily.
 
 ## Development
 
