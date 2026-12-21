@@ -7,13 +7,18 @@
 #   GUARDARA_URL                 Guardara AI's address, such as https://www.guardara.ai
 #   GUARDARA_REGISTRATION_CODE   the one-time gsv_ code from the account's page in Guardara AI
 #
+# and on AWS two optional ones, from the template's ScanData and ScanImages (off unless "true"):
+#
+#   GUARDARA_SCAN_DATA           true: also sample this region's S3 buckets for sensitive data
+#   GUARDARA_SCAN_IMAGES         true: also scan this region's ECR images and Lambda packages
+#
 # It reads where it runs from the cloud's metadata service (account, subscription or project,
 # region and instance), trades the code for the scanner's own token at Guardara AI
 # (POST /api/scanner/register), and keeps the token in a root-only file. Then it installs
 # Guardara Sensor from Guardara AI (checked against the release's SHA256SUMS), downloads the
 # vulnerability advisories, and runs `guardara-node hosted-scan` as the guardara-scanner service.
-# That service takes this account's disk scans only, in this region, and scans the disks here
-# with the VM's own permissions.
+# That service takes this account's disk scans (and on AWS, when they are on, its S3 and ECR
+# scans) in this region only, and reads them here with the VM's own permissions.
 #
 # Running it again is safe: with the same code (or none) it keeps the token it has, and a new code
 # registers the VM again. It prints neither the code nor the token. Logs: the cloud's setup log
@@ -43,6 +48,15 @@ unset GUARDARA_REGISTRATION_CODE
 case "$cloud" in aws | azure | gcp) ;; *) fail "GUARDARA_CLOUD must be aws, azure or gcp" ;; esac
 url="${url%/}"
 [[ "$url" =~ ^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?$ ]] || fail "GUARDARA_URL must be Guardara AI's https:// address with no path"
+# S3 and ECR scans, AWS only: the template grants the VM read access to them only when they are on.
+scan_data="${GUARDARA_SCAN_DATA:-false}"
+scan_images="${GUARDARA_SCAN_IMAGES:-false}"
+for v in "$scan_data" "$scan_images"; do
+  case "$v" in true | false) ;; *) fail "GUARDARA_SCAN_DATA and GUARDARA_SCAN_IMAGES must be true or false" ;; esac
+done
+if [ "$cloud" != aws ] && { [ "$scan_data" = true ] || [ "$scan_images" = true ]; }; then
+  fail "S3 and ECR scans run on AWS only"
+fi
 
 umask 077
 install -d -m 0755 "$ETC" "$LIB" "$VAR" "$VAR/osv" "$UNITS"
@@ -137,8 +151,9 @@ else
 fi
 
 # What `guardara-node hosted-scan` reads. On AWS it scans the instances of its own account with
-# its instance role; on Azure and Google Cloud, GUARDARA_HOSTED_DISK_IN_PLACE=1 has it scan its
-# own subscription or project with its managed identity or service account.
+# its instance role (and, when they are on, its S3 buckets and ECR images); on Azure and Google
+# Cloud, GUARDARA_HOSTED_DISK_IN_PLACE=1 has it scan its own subscription or project with its
+# managed identity or service account.
 {
   echo "# Guardara scanner VM settings (scanner/setup.sh). The token is in $TOKEN_FILE, not here."
   echo "GUARDARA_URL=$url"
@@ -148,8 +163,8 @@ fi
   echo "GUARDARA_HOSTED_CONFIG=0"
   echo "GUARDARA_HOSTED_DISKS=1"
   echo "GUARDARA_HOSTED_DISK_CLOUD=$cloud"
-  echo "GUARDARA_HOSTED_DATA=0"
-  echo "GUARDARA_HOSTED_IMAGES=0"
+  if [ "$scan_data" = true ]; then echo "GUARDARA_HOSTED_DATA=1"; else echo "GUARDARA_HOSTED_DATA=0"; fi
+  if [ "$scan_images" = true ]; then echo "GUARDARA_HOSTED_IMAGES=1"; else echo "GUARDARA_HOSTED_IMAGES=0"; fi
   echo "GUARDARA_OSV_DIR=/var/lib/guardara/osv"
   echo "HOSTED_SCAN_POLL_SECONDS=60"
 } >"$ETC/scanner.env"
@@ -258,4 +273,7 @@ for attempt in 1 2 3 4 5; do
 done
 systemctl start guardara-scanner-update.timer
 systemctl start guardara-scanner.service || log "the scanner starts once Guardara Sensor is installed (guardara-scanner-update.timer)"
-log "set up: the guardara-scanner service takes this $cloud account's disk scans in $region"
+kinds="disk"
+[ "$scan_data" = true ] && kinds="$kinds, S3"
+[ "$scan_images" = true ] && kinds="$kinds, ECR"
+log "set up: the guardara-scanner service takes this $cloud account's scans ($kinds) in $region"
