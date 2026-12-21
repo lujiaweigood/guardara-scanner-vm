@@ -18,9 +18,10 @@ instead. You don't install anything on your own VMs.
 | Scans as | its instance role | its system-assigned managed identity | its own service account |
 | Network | a VPC of its own; outbound HTTPS only | a VNet of its own; outbound HTTP(S) only | a VPC network of its own; outbound HTTP(S) only |
 | Inbound access | none (Session Manager works) | none | none (OS Login, no project SSH keys) |
+| If it fails | an Auto Scaling group of one starts a new instance, which carries on with the token its stack keeps | Azure restarts it, with its disk | Compute Engine restarts it, with its disk |
 
-Your cloud bills you for the VM, its disk and its temporary snapshots. Each template lets you pick
-a bigger size.
+Your cloud bills you for the VM, its disk and its temporary snapshots, and on AWS for the Secrets
+Manager secret that keeps its token. Each template lets you pick a bigger size.
 
 ## Deploy it
 
@@ -80,18 +81,21 @@ scans), or the VM has nothing of that kind to take. With `ScanImages=true`, pick
 `t3.large` (`InstanceType=t3.large`): the image scanner keeps its own copy of the vulnerability
 advisories in memory, beside the disk scanner's.
 
-Changing either one changes the VM's setup, so AWS replaces the instance and it registers again:
-make a new code on the account's page first (see [Replace it](#replace-it)).
+Changing either one changes the VM's setup, so AWS replaces the instance. The new instance carries
+on with the token its stack keeps ([If it fails](#if-it-fails)), so you don't need a new code.
 
 ## What it is allowed to do
 
 The templates give the VM only what disk scanning needs:
 
 - **AWS**: describe instances, volumes and snapshots in its region; make snapshots and volumes
-  tagged `guardara-scan` and delete only those; attach them to itself only; use KMS keys through
-  EC2 for encrypted volumes; and the IAM reads that tell Guardara AI whose access key it found on a
-  disk (`GetAccessKeyLastUsed`, the user's and groups' policies). `AmazonSSMManagedInstanceCore`
-  lets you reach it with Session Manager. Only with `ScanData=true`: list the buckets and their
+  tagged `guardara-scan` and delete only those; attach them only to the instance its Auto Scaling
+  group runs (the group tags it `guardara-scanner-vm=<stack name>`; the VM can tag only the
+  snapshots and volumes it makes); use KMS keys through EC2 for encrypted volumes; read and write
+  its own token secret (the stack's `TokenSecret`, nothing else in Secrets Manager); and the IAM
+  reads that tell Guardara AI whose access key it found on a disk (`GetAccessKeyLastUsed`, the
+  user's and groups' policies). `AmazonSSMManagedInstanceCore` lets you reach it with Session
+  Manager. Only with `ScanData=true`: list the buckets and their
   public access block and read their objects (`s3:GetObject`), using KMS keys through S3. Only with
   `ScanImages=true`: pull ECR images in its region, list ECS tasks and Lambda functions there and
   read their code and layers, using KMS keys through ECR. Nothing it reads is written anywhere.
@@ -106,12 +110,29 @@ It accepts no inbound connections. It talks to Guardara AI (to register, ask for
 send results), to GitHub (Guardara Sensor's release, through Guardara AI's download links), to the
 vulnerability advisory sources, and to the cloud's own APIs.
 
+## If it fails
+
+- **AWS**: the instance runs in an Auto Scaling group of one, in either of two Availability Zones.
+  When it stops, is terminated or fails its EC2 status checks, the group starts a new instance in
+  its place. The code works only once, so when the VM registers it keeps its scanner token in the
+  stack's Secrets Manager secret (`TokenSecret`). A new instance takes the token from there and
+  carries on, with no new code. Only the VM and your account's administrators can read the secret,
+  and it is deleted with the stack.
+- **Azure** restarts the VM on healthy hardware when its host fails, and **Google Cloud** restarts
+  it (Compute Engine's automatic restart). Either way it keeps its disk, and the token on it.
+
+If its token no longer works (you chose **Stop using it** or **Replace it** in Guardara AI), a new
+instance can't use it either: deploy again with a new code (below).
+
 ## Replace it
 
 To register it again (say you chose **Replace it** in Guardara AI, or the code expired before the VM
 started), make a new code on the account's page and run the same commands with it.
 
-- **AWS** replaces the instance (the code is in its launch template).
+- **AWS** replaces the instance (the code is in its launch template); the new instance registers
+  with the new code and keeps the new token. A stack made from an earlier template, which ran the
+  VM as a lone instance, moves to the Auto Scaling group this way too: its instance never kept its
+  token, so the move needs a new code.
 - **Azure** runs setup again on the same VM; it registers with the new code.
 - **Google Cloud** replaces the instance (the code is in its startup script).
 
@@ -130,7 +151,8 @@ cloud stops billing you for it:
 aws cloudformation delete-stack --region <region> --stack-name guardara-scanner-vm
 ```
 
-If a scan was running, delete what it left: snapshots and volumes tagged `guardara-scan=true`
+That deletes the Auto Scaling group and its instance, and the secret that kept the token (Secrets
+Manager may hold it for a recovery period first). If a scan was running, delete what it left: snapshots and volumes tagged `guardara-scan=true`
 (`aws ec2 describe-snapshots --owner-ids self --filters Name=tag-key,Values=guardara-scan`,
 `aws ec2 describe-volumes --filters Name=tag-key,Values=guardara-scan`).
 
@@ -191,6 +213,10 @@ shellcheck scanner/setup.sh tests/setup_test.sh
 cfn-lint dist/aws-scanner-vm.yaml
 (cd dist/guardara-scanner-vm-gcp && terraform init -backend=false && terraform validate)
 ```
+
+EC2 user data holds 16 KB, so the AWS template gets `setup.sh` without its comment lines (the
+scripts it writes keep theirs); `tests/check_templates.py` checks that nothing else differs and runs
+the setup tests on that copy too.
 
 CI runs all of these. To publish a release, push a tag (`git tag v1.2.3 && git push origin v1.2.3`)
 or publish a release with a new `v*` tag on GitHub's Releases page; either way the release workflow

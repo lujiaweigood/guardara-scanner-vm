@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Builds the release templates in dist/ from the sources.
 
-  aws/scanner-vm.yaml    -> dist/aws-scanner-vm.yaml        (scanner/setup.sh in the user data)
+  aws/scanner-vm.yaml    -> dist/aws-scanner-vm.yaml        (scanner/setup.sh in the user data,
+                                                             without its comment lines)
   azure/scanner-vm.json  -> dist/azure-scanner-vm.json      (scanner/setup.sh in the setup script)
   gcp/*.tf               -> dist/guardara-scanner-vm-gcp/   (with scanner/setup.sh beside them;
                                                              released as gcp-scanner-vm.tar.gz)
@@ -13,6 +14,7 @@ dist/ is committed so the templates can be read and reviewed as they ship. CI ru
 import filecmp
 import json
 import pathlib
+import re
 import shutil
 import sys
 import tempfile
@@ -21,6 +23,8 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 INCLUDE = "#@include scanner/setup.sh"
 # EC2 user data is at most 16 KB before base64; leave room for the lines before the script.
 AWS_USER_DATA_LIMIT = 16 * 1024 - 512
+# A here-document's start (<<EOF, <<'EOF'), not a here-string (<<<).
+HEREDOC = re.compile(r"(?<!<)<<(?!<)-?\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1")
 GCP_DIR = "guardara-scanner-vm-gcp"
 
 
@@ -34,7 +38,29 @@ def setup_script() -> str:
     return body
 
 
+def without_comments(script: str) -> str:
+    """setup.sh for EC2 user data, which can't afford its comments: every comment line dropped,
+    except inside here-documents (the scripts setup.sh writes keep theirs, #! lines included)."""
+    out, end = [], None
+    for line in script.splitlines():
+        if end is not None:
+            out.append(line)
+            if line == end:
+                end = None
+            continue
+        if line.lstrip().startswith("#"):
+            continue
+        out.append(line)
+        m = HEREDOC.search(line)
+        if m:
+            end = m.group(2)
+    if end is not None:
+        sys.exit(f"scanner/setup.sh: here-document {end} never ends")
+    return "\n".join(out) + "\n"
+
+
 def render_aws(script: str) -> str:
+    script = without_comments(script)
     out, found = [], 0
     for line in (ROOT / "aws/scanner-vm.yaml").read_text().splitlines():
         if line.strip() == INCLUDE:

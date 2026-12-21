@@ -5,8 +5,8 @@ Description: >-
   one EC2 instance in this account and region. It snapshots this region's instances, reads the
   snapshots here with its own instance role, and sends Guardara AI the results only. Optionally it
   also samples this region's S3 buckets and scans its ECR images and Lambda packages, in place. It
-  runs in a VPC of its own with no inbound access. Register it with a one-time code from the
-  account's page in Guardara AI.
+  runs in a VPC of its own with no inbound access, in an Auto Scaling group of one that replaces it
+  if it fails. Register it with a one-time code from the account's page in Guardara AI.
 
 Metadata:
   AWS::CloudFormation::Interface:
@@ -112,6 +112,23 @@ Resources:
     Properties:
       SubnetId: !Ref Subnet
       RouteTableId: !Ref RouteTable
+  # A second Availability Zone, so the Auto Scaling group can start a replacement when the first
+  # zone can't.
+  Subnet2:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.248.0.64/26
+      AvailabilityZone: !Select [1, !GetAZs ""]
+      MapPublicIpOnLaunch: false
+      Tags:
+        - { Key: Name, Value: guardara-scanner-vm }
+        - { Key: CreatedBy, Value: guardara-scanner-vm }
+  Subnet2Routes:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref Subnet2
+      RouteTableId: !Ref RouteTable
   SecurityGroup:
     Type: AWS::EC2::SecurityGroup
     Properties:
@@ -124,8 +141,8 @@ Resources:
         - { Key: CreatedBy, Value: guardara-scanner-vm }
 
   # The instance's own permissions. AmazonSSMManagedInstanceCore lets an admin open a Session
-  # Manager shell on it (there is no SSH). The disk policy below is everything else, with the S3
-  # and ECR policies only when ScanData or ScanImages is on.
+  # Manager shell on it (there is no SSH). The token and disk policies below are everything else,
+  # with the S3 and ECR policies only when ScanData or ScanImages is on.
   InstanceRole:
     Type: AWS::IAM::Role
     Properties:
@@ -145,10 +162,36 @@ Resources:
     Properties:
       Roles: [!Ref InstanceRole]
 
+  # Where the VM keeps its scanner token, so an instance that replaces it (the Auto Scaling group
+  # starts one when the VM fails or is terminated) carries on without a new code. The VM writes the
+  # token here when it registers; this placeholder is all the template ever sets. Leave this
+  # resource as it is in later versions: a change would make CloudFormation reset the secret.
+  TokenSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Description: Guardara scanner VM's token (written by the VM; deleted with this stack)
+      SecretString: none
+      Tags:
+        - { Key: CreatedBy, Value: guardara-scanner-vm }
+  TokenPolicy:
+    Type: AWS::IAM::Policy
+    Properties:
+      PolicyName: GuardaraScannerVmToken
+      Roles: [!Ref InstanceRole]
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: KeepItsOwnToken
+            Effect: Allow
+            Action: [secretsmanager:GetSecretValue, secretsmanager:PutSecretValue]
+            Resource: !Ref TokenSecret
+
   # Disk scans: snapshot an instance's volume, restore it as a volume attached to the scanner only,
   # read it, and delete both. Everything the scanner makes is tagged guardara-scan, and it can
   # attach, detach and delete nothing else. It cannot change, stop or detach anything from the
-  # instances it scans. The same permissions as Guardara Sensor's deploy/iam/snapshot-scanner-role.yaml.
+  # instances it scans. The same permissions as Guardara Sensor's deploy/iam/snapshot-scanner-role.yaml,
+  # except that the scanner is the instance the Auto Scaling group tags with this stack's name (its
+  # ID changes when the group replaces it); the scanner itself can tag only what it creates.
   DiskScanPolicy:
     Type: AWS::IAM::Policy
     Properties:
@@ -195,7 +238,8 @@ Resources:
           - Sid: ToTheScannerOnly
             Effect: Allow
             Action: [ec2:AttachVolume, ec2:DetachVolume]
-            Resource: !Sub "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:instance/${Scanner}"
+            Resource: !Sub "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:instance/*"
+            Condition: { StringEquals: { "aws:ResourceTag/guardara-scanner-vm": !Ref "AWS::StackName" } }
           - Sid: DeleteScanVolumes
             Effect: Allow
             Action: ec2:DeleteVolume
@@ -313,6 +357,11 @@ Resources:
     Type: AWS::EC2::LaunchTemplate
     Properties:
       LaunchTemplateData:
+        ImageId: "{{resolve:ssm:/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64}}"
+        InstanceType: !Ref InstanceType
+        IamInstanceProfile: { Arn: !GetAtt InstanceProfile.Arn }
+        NetworkInterfaces:
+          - { DeviceIndex: 0, AssociatePublicIpAddress: true, DeleteOnTermination: true, Groups: [!Ref SecurityGroup] }
         MetadataOptions: { HttpEndpoint: enabled, HttpTokens: required, HttpPutResponseHopLimit: 1 }
         BlockDeviceMappings:
           - DeviceName: /dev/xvda
@@ -335,31 +384,10 @@ Resources:
                 - "GUARDARA_SCAN_IMAGES='"
                 - !Ref ScanImages
                 - "'\n"
+                - "GUARDARA_TOKEN_SECRET='"
+                - !Ref TokenSecret
+                - "'\n"
                 - |
-                  # Guardara scanner VM: first-boot setup, the same on AWS, Azure and Google Cloud.
-                  #
-                  # Each cloud's template runs this as root once the VM is up, with three settings before it:
-                  #
-                  #   GUARDARA_CLOUD               aws, azure or gcp
-                  #   GUARDARA_URL                 Guardara AI's address, such as https://www.guardara.ai
-                  #   GUARDARA_REGISTRATION_CODE   the one-time gsv_ code from the account's page in Guardara AI
-                  #
-                  # and on AWS two optional ones, from the template's ScanData and ScanImages (off unless "true"):
-                  #
-                  #   GUARDARA_SCAN_DATA           true: also sample this region's S3 buckets for sensitive data
-                  #   GUARDARA_SCAN_IMAGES         true: also scan this region's ECR images and Lambda packages
-                  #
-                  # It reads where it runs from the cloud's metadata service (account, subscription or project,
-                  # region and instance), trades the code for the scanner's own token at Guardara AI
-                  # (POST /api/scanner/register), and keeps the token in a root-only file. Then it installs
-                  # Guardara Sensor from Guardara AI (checked against the release's SHA256SUMS), downloads the
-                  # vulnerability advisories, and runs `guardara-node hosted-scan` as the guardara-scanner service.
-                  # That service takes this account's disk scans (and on AWS, when they are on, its S3 and ECR
-                  # scans) in this region only, and reads them here with the VM's own permissions.
-                  #
-                  # Running it again is safe: with the same code (or none) it keeps the token it has, and a new code
-                  # registers the VM again. It prints neither the code nor the token. Logs: the cloud's setup log
-                  # (README.md), and `journalctl -u guardara-scanner -u guardara-scanner-update`.
                   set -euo pipefail
 
                   R="${GUARDARA_ROOT:-}" # tests only: install under this directory instead of /
@@ -385,7 +413,6 @@ Resources:
                   case "$cloud" in aws | azure | gcp) ;; *) fail "GUARDARA_CLOUD must be aws, azure or gcp" ;; esac
                   url="${url%/}"
                   [[ "$url" =~ ^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?$ ]] || fail "GUARDARA_URL must be Guardara AI's https:// address with no path"
-                  # S3 and ECR scans, AWS only: the template grants the VM read access to them only when they are on.
                   scan_data="${GUARDARA_SCAN_DATA:-false}"
                   scan_images="${GUARDARA_SCAN_IMAGES:-false}"
                   for v in "$scan_data" "$scan_images"; do
@@ -393,6 +420,12 @@ Resources:
                   done
                   if [ "$cloud" != aws ] && { [ "$scan_data" = true ] || [ "$scan_images" = true ]; }; then
                     fail "S3 and ECR scans run on AWS only"
+                  fi
+                  token_secret="${GUARDARA_TOKEN_SECRET:-}"
+                  if [ -n "$token_secret" ]; then
+                    [ "$cloud" = aws ] || fail "GUARDARA_TOKEN_SECRET is for AWS only"
+                    [[ "$token_secret" =~ ^arn:aws[a-z-]*:secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:[A-Za-z0-9/_+=.@-]+$ ]] ||
+                      fail "GUARDARA_TOKEN_SECRET must be a Secrets Manager secret's ARN"
                   fi
 
                   umask 077
@@ -404,8 +437,6 @@ Resources:
                   for k in sys.argv[1:]: d = d[k]
                   print(d)' "$@"; }
 
-                  # Where this VM runs: account (AWS account, Azure subscription or Google Cloud project), region
-                  # and instance, from the cloud's metadata service.
                   metadata() {
                     local get=(curl -fsS --retry 5 --retry-connrefused --retry-delay 2 --max-time "$METADATA_TIMEOUT")
                     case "$cloud" in
@@ -438,8 +469,6 @@ Resources:
                     [ -n "$account" ] && [ -n "$region" ] || fail "the $cloud metadata service did not say where this VM runs"
                   }
 
-                  # Trades the registration code for the scanner's token. A refusal (a wrong, used or expired
-                  # code, or a VM in another account) stops here; a network error or a busy server is retried.
                   register() {
                     [[ "$code" =~ ^gsv_[A-Za-z0-9_-]{32}$ ]] ||
                       fail "GUARDARA_REGISTRATION_CODE is missing or malformed: make a registration code on the account's page in Guardara AI and deploy the scanner VM with it"
@@ -475,22 +504,69 @@ Resources:
                     fail "could not reach Guardara AI to register; deploy the scanner VM again with a new registration code"
                   }
 
+                  restore() {
+                    [ -n "$token_secret" ] || return 1
+                    local attempt kept_hash="" kept_token=""
+                    for attempt in 1 2 3 4 5 6; do
+                      if aws secretsmanager get-secret-value --region "$region" --secret-id "$token_secret" \
+                        --query SecretString --output text >"$WORK/kept" 2>"$WORK/kept.err"; then
+                        read -r kept_hash kept_token <"$WORK/kept" || true
+                        rm -f "$WORK/kept"
+                        [[ "$kept_token" =~ ^gas_[A-Za-z0-9_-]{32}$ ]] || return 1
+                        [ -z "$code_hash" ] || [ "$kept_hash" = "$code_hash" ] || return 1
+                        printf '%s\n' "$kept_token" >"$WORK/token"
+                        install -m 0600 "$WORK/token" "$TOKEN_FILE"
+                        rm -f "$WORK/token"
+                        echo "$kept_hash" >"$ETC/registration-code.sha256"
+                        log "took the token this VM's stack keeps (this instance replaced one that registered)"
+                        return 0
+                      fi
+                      log "reading the token this VM's stack keeps, attempt $attempt: $(head -c 300 "$WORK/kept.err" | tr '\n' ' ')"
+                      sleep "$RETRY_SECONDS"
+                    done
+                    log "could not read the token this VM's stack keeps; registering with the code"
+                    return 1
+                  }
+
+                  keep() {
+                    [ -n "$token_secret" ] || return 0
+                    printf '%s %s' "$code_hash" "$(cat "$TOKEN_FILE")" >"$WORK/keep"
+                    if aws secretsmanager put-secret-value --region "$region" --secret-id "$token_secret" \
+                      --secret-string "file://$WORK/keep" >/dev/null 2>"$WORK/keep.err"; then
+                      log "kept the token in this VM's stack (Secrets Manager), for an instance that replaces this one"
+                    else
+                      log "could not keep the token in this VM's stack ($(head -c 300 "$WORK/keep.err" | tr '\n' ' ')); if this instance is replaced, deploy the scanner VM again with a new code"
+                    fi
+                    rm -f "$WORK/keep"
+                  }
+
+                  moved() {
+                    [ -n "$instance" ] || return 0
+                    printf 'Authorization: Bearer %s\n' "$(cat "$TOKEN_FILE")" >"$WORK/auth"
+                    INSTANCE="$instance" python3 -c 'import json, os; print(json.dumps({"instance": os.environ["INSTANCE"]}))' >"$WORK/moved"
+                    local status
+                    status=$(curl -sS --max-time 30 -o /dev/null -w '%{http_code}' -X POST -H @"$WORK/auth" \
+                      -H "Content-Type: application/json" --data-binary @"$WORK/moved" "$url/api/scanner/instance") || status=000
+                    rm -f "$WORK/auth" "$WORK/moved"
+                    case "$status" in
+                      2??) log "told Guardara AI it now runs on $instance" ;;
+                      *) log "could not tell Guardara AI it now runs on $instance (HTTP $status); the account's page shows the instance that registered" ;;
+                    esac
+                  }
+
                   metadata
-                  # A code this VM hasn't used yet registers it (again: Replace it in Guardara AI hands out a new
-                  # code); without one, or with the code it already used, it keeps the token it has.
                   code_hash=""
                   [ -z "$code" ] || code_hash=$(printf '%s' "$code" | sha256sum | cut -d' ' -f1)
                   if [ -s "$TOKEN_FILE" ] && { [ -z "$code_hash" ] || [ "$code_hash" = "$(cat "$ETC/registration-code.sha256" 2>/dev/null)" ]; }; then
                     log "already registered; keeping the token in $TOKEN_FILE"
+                  elif restore; then
+                    moved
                   else
                     register
                     echo "$code_hash" >"$ETC/registration-code.sha256"
+                    keep
                   fi
 
-                  # What `guardara-node hosted-scan` reads. On AWS it scans the instances of its own account with
-                  # its instance role (and, when they are on, its S3 buckets and ECR images); on Azure and Google
-                  # Cloud, GUARDARA_HOSTED_DISK_IN_PLACE=1 has it scan its own subscription or project with its
-                  # managed identity or service account.
                   {
                     echo "# Guardara scanner VM settings (scanner/setup.sh). The token is in $TOKEN_FILE, not here."
                     echo "GUARDARA_URL=$url"
@@ -507,7 +583,6 @@ Resources:
                   } >"$ETC/scanner.env"
                   chmod 0644 "$ETC/scanner.env"
 
-                  # The service's entry point: reads the token from its root-only file when it starts.
                   cat >"$LIB/run.sh" <<'EOF'
                   #!/bin/sh
                   set -eu
@@ -517,8 +592,6 @@ Resources:
                   exec "$R/usr/local/bin/guardara-node" hosted-scan
                   EOF
 
-                  # Installs the latest Guardara Sensor package when it changed (checked against the release's
-                  # SHA256SUMS), refreshes the advisories once a day, and restarts the scanner when either changed.
                   cat >"$LIB/update.sh" <<'EOF'
                   #!/bin/sh
                   set -eu
@@ -602,7 +675,6 @@ Resources:
 
                   systemctl daemon-reload
                   systemctl enable guardara-scanner.service guardara-scanner-update.timer
-                  # The first install; if it fails (Guardara AI or the download not reachable yet), the timer tries again.
                   for attempt in 1 2 3 4 5; do
                     if "$LIB/update.sh"; then break; fi
                     log "install attempt $attempt failed; trying again in ${RETRY_SECONDS}s"
@@ -614,30 +686,36 @@ Resources:
                   [ "$scan_data" = true ] && kinds="$kinds, S3"
                   [ "$scan_images" = true ] && kinds="$kinds, ECR"
                   log "set up: the guardara-scanner service takes this $cloud account's scans ($kinds) in $region"
-  Scanner:
-    Type: AWS::EC2::Instance
-    # The route lets it reach Guardara AI at first boot.
-    DependsOn: [DefaultRoute, SubnetRoutes]
+  # One instance at a time, in either subnet. EC2 health checks: the group replaces the instance when
+  # it stops, is terminated or fails its status checks, and the new one finds its token in
+  # TokenSecret. A new launch template version (a new code, instance type or image) replaces it too.
+  ScannerGroup:
+    Type: AWS::AutoScaling::AutoScalingGroup
+    # The route lets it reach Guardara AI at first boot; TokenPolicy lets it read its token.
+    DependsOn: [DefaultRoute, SubnetRoutes, Subnet2Routes, TokenPolicy]
+    UpdatePolicy:
+      AutoScalingRollingUpdate: { MinInstancesInService: 0, MaxBatchSize: 1 }
     Properties:
-      ImageId: "{{resolve:ssm:/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64}}"
-      InstanceType: !Ref InstanceType
-      IamInstanceProfile: !Ref InstanceProfile
+      MinSize: "1"
+      MaxSize: "1"
+      DesiredCapacity: "1"
       LaunchTemplate:
         LaunchTemplateId: !Ref LaunchTemplate
         Version: !GetAtt LaunchTemplate.LatestVersionNumber
-      NetworkInterfaces:
-        - DeviceIndex: "0"
-          SubnetId: !Ref Subnet
-          GroupSet: [!Ref SecurityGroup]
-          AssociatePublicIpAddress: true
+      VPCZoneIdentifier: [!Ref Subnet, !Ref Subnet2]
+      HealthCheckType: EC2
+      HealthCheckGracePeriod: 300
       Tags:
-        - { Key: Name, Value: guardara-scanner-vm }
-        - { Key: CreatedBy, Value: guardara-scanner-vm }
+        - { Key: Name, Value: guardara-scanner-vm, PropagateAtLaunch: true }
+        - { Key: CreatedBy, Value: guardara-scanner-vm, PropagateAtLaunch: true }
+        - { Key: guardara-scanner-vm, Value: !Ref "AWS::StackName", PropagateAtLaunch: true }
 
 Outputs:
-  InstanceId:
-    Description: The scanner VM. Its setup log is /var/log/cloud-init-output.log; its service is guardara-scanner.
-    Value: !Ref Scanner
+  ScannerGroup:
+    Description: >-
+      The scanner VM's Auto Scaling group (one instance). The instance's setup log is
+      /var/log/cloud-init-output.log; its service is guardara-scanner.
+    Value: !Ref ScannerGroup
   Region:
     Description: The region whose instance disks it scans
     Value: !Ref AWS::Region
