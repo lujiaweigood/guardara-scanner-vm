@@ -108,6 +108,18 @@ check("#@include" not in aws, "aws: the include line was replaced")
 check("NoEcho: true" in aws, "aws: RegistrationCode is NoEcho")
 check("HttpTokens: required" in aws, "aws: IMDSv2 only")
 check(re.search(r"^\s+set -euo pipefail$", aws, re.M) is not None, "aws: setup.sh is in the user data")
+# S3 and ECR scans: off by default, their policies only when on, and the setting reaches setup.sh.
+for param, cond, policy, env in (
+    ("ScanData", "DataScans", "DataScanPolicy", "GUARDARA_SCAN_DATA"),
+    ("ScanImages", "ImageScans", "ImageScanPolicy", "GUARDARA_SCAN_IMAGES"),
+):
+    block = re.search(rf"^  {param}:\n((?:    .*\n)+)", aws, re.M)
+    check(block is not None and 'Default: "false"' in block.group(1), f"aws: {param} is off by default")
+    check(re.search(rf"^  {cond}: !Equals \[!Ref {param}, \"true\"\]$", aws, re.M) is not None, f"aws: {cond} is {param} on")
+    pol = re.search(rf"^  {policy}:\n((?:    .*\n|\n)+?)(?=^  \S)", aws, re.M)
+    check(pol is not None and f"Condition: {cond}" in pol.group(1), f"aws: {policy} only with {cond}")
+    check(pol is not None and not re.search(r"Action:.*(Put|Delete|Create|Update|Tag)", pol.group(1)), f"aws: {policy} is read only")
+    check(f'- "{env}=\'"\n                - !Ref {param}' in aws, f"aws: {param} reaches setup.sh as {env}")
 
 # Google Cloud
 gcp = DIST / "guardara-scanner-vm-gcp"

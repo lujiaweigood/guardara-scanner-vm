@@ -2,9 +2,10 @@ AWSTemplateFormatVersion: "2010-09-09"
 Description: >-
   Guardara scanner VM (github.com/lujiaweigood/guardara-scanner-vm): Guardara's disk scanner on
   one EC2 instance in this account and region. It snapshots this region's instances, reads the
-  snapshots here with its own instance role, and sends Guardara AI the results only. It runs in a
-  VPC of its own with no inbound access. Register it with a one-time code from the account's page
-  in Guardara AI.
+  snapshots here with its own instance role, and sends Guardara AI the results only. Optionally it
+  also samples this region's S3 buckets and scans its ECR images and Lambda packages, in place. It
+  runs in a VPC of its own with no inbound access. Register it with a one-time code from the
+  account's page in Guardara AI.
 
 Metadata:
   AWS::CloudFormation::Interface:
@@ -13,6 +14,8 @@ Metadata:
         Parameters: [RegistrationCode, GuardaraUrl]
       - Label: { default: The scanner VM }
         Parameters: [InstanceType]
+      - Label: { default: "Optional scans (S3 and ECR), in place" }
+        Parameters: [ScanData, ScanImages]
 
 Parameters:
   RegistrationCode:
@@ -35,6 +38,26 @@ Parameters:
     Default: t3.medium
     AllowedValues: [t3.medium, t3.large, t3.xlarge]
     Description: The scanner's instance type (x86_64). AWS bills it to this account.
+  ScanData:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: >-
+      true: also sample this region's S3 buckets for sensitive data and read their Terraform state
+      files, in place. The instance gets read access to S3 for this. Guardara AI keeps only what
+      kind of data it found and how much, never the content.
+  ScanImages:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: >-
+      true: also scan this region's ECR images (pushed, and run by ECS tasks or Lambda functions)
+      and Lambda packages for vulnerable packages, in place. The instance gets read access to ECR,
+      ECS and Lambda in this region for this. Guardara AI keeps only the package list.
+
+Conditions:
+  DataScans: !Equals [!Ref ScanData, "true"]
+  ImageScans: !Equals [!Ref ScanImages, "true"]
 
 Resources:
   # A network of its own: one public subnet, so the scanner touches none of the account's
@@ -100,11 +123,12 @@ Resources:
         - { Key: CreatedBy, Value: guardara-scanner-vm }
 
   # The instance's own permissions. AmazonSSMManagedInstanceCore lets an admin open a Session
-  # Manager shell on it (there is no SSH). The disk policy below is everything else.
+  # Manager shell on it (there is no SSH). The disk policy below is everything else, with the S3
+  # and ECR policies only when ScanData or ScanImages is on.
   InstanceRole:
     Type: AWS::IAM::Role
     Properties:
-      Description: Guardara scanner VM in this account (scans this region's instance disks in place)
+      Description: Guardara scanner VM in this account (scans this region's instance disks, and optionally S3 and ECR, in place)
       AssumeRolePolicyDocument:
         Version: "2012-10-17"
         Statement:
@@ -210,6 +234,78 @@ Resources:
               - iam:GetGroupPolicy
             Resource: "*"
 
+  # S3 scans (ScanData): list the buckets and read the start of a limited number of objects in
+  # this region's buckets (the scanner skips other regions'), including Terraform state files.
+  # Read only. The same access as the role stack's EnableDataScanning, plus the bucket listing
+  # and public-access reads the role gets from its read-only AWS managed policies.
+  DataScanPolicy:
+    Type: AWS::IAM::Policy
+    Condition: DataScans
+    Properties:
+      PolicyName: GuardaraScannerVmDataScans
+      Roles: [!Ref InstanceRole]
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: ListBuckets
+            Effect: Allow
+            Action: [s3:ListAllMyBuckets, s3:ListBucket, s3:GetBucketLocation, s3:GetBucketPublicAccessBlock]
+            Resource: "*"
+          - Sid: ReadObjectsToSample
+            Effect: Allow
+            Action: s3:GetObject
+            Resource: !Sub "arn:${AWS::Partition}:s3:::*/*"
+          - Sid: DecryptThroughS3InThisRegion
+            Effect: Allow
+            Action: kms:Decrypt
+            Resource: "*"
+            Condition: { StringEquals: { "kms:ViaService": !Sub "s3.${AWS::Region}.amazonaws.com" } }
+
+  # ECR scans (ScanImages): list this region's repositories, images, running ECS tasks and Lambda
+  # functions, and pull images and function packages to read their package lists. Read only, in
+  # this region. The same access as the role stack's EnableImageScanning, plus the listings the
+  # role gets from its read-only AWS managed policies.
+  ImageScanPolicy:
+    Type: AWS::IAM::Policy
+    Condition: ImageScans
+    Properties:
+      PolicyName: GuardaraScannerVmImageScans
+      Roles: [!Ref InstanceRole]
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: SignInToECR
+            Effect: Allow
+            Action: ecr:GetAuthorizationToken
+            Resource: "*"
+          - Sid: ListAndPullImagesInThisRegion
+            Effect: Allow
+            Action:
+              - ecr:DescribeRepositories
+              - ecr:DescribeImages
+              - ecr:BatchGetImage
+              - ecr:GetDownloadUrlForLayer
+              - ecr:BatchCheckLayerAvailability
+            Resource: !Sub "arn:${AWS::Partition}:ecr:${AWS::Region}:${AWS::AccountId}:repository/*"
+          - Sid: RunningTasksAndFunctionsInThisRegion
+            Effect: Allow
+            Action: [ecs:ListClusters, ecs:ListTasks, ecs:DescribeTasks, lambda:ListFunctions]
+            Resource: "*"
+            Condition: { StringEquals: { "aws:RequestedRegion": !Ref "AWS::Region" } }
+          - Sid: ReadFunctions
+            Effect: Allow
+            Action: lambda:GetFunction
+            Resource: !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:*"
+          - Sid: ReadFunctionLayers
+            Effect: Allow
+            Action: lambda:GetLayerVersion
+            Resource: !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:*:layer:*:*"
+          - Sid: DecryptThroughECRInThisRegion
+            Effect: Allow
+            Action: kms:Decrypt
+            Resource: "*"
+            Condition: { StringEquals: { "kms:ViaService": !Sub "ecr.${AWS::Region}.amazonaws.com" } }
+
   # The instance's settings and first-boot setup. They sit in the launch template, so deploying
   # with a new registration code (Replace it in Guardara AI) replaces the instance.
   LaunchTemplate:
@@ -231,6 +327,12 @@ Resources:
                 - "'\n"
                 - "GUARDARA_REGISTRATION_CODE='"
                 - !Ref RegistrationCode
+                - "'\n"
+                - "GUARDARA_SCAN_DATA='"
+                - !Ref ScanData
+                - "'\n"
+                - "GUARDARA_SCAN_IMAGES='"
+                - !Ref ScanImages
                 - "'\n"
                 - |
                   #@include scanner/setup.sh

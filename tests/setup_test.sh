@@ -96,6 +96,7 @@ FAKE
 run_setup() { # cloud code [url]
   env -i PATH="$T/bin:$PATH" HOME="$T" FAKE_DIR="$T/fake" GUARDARA_ROOT="$T/root" GUARDARA_RETRY_SECONDS=0 \
     GUARDARA_CLOUD="$1" GUARDARA_REGISTRATION_CODE="$2" GUARDARA_URL="${3:-https://guardara.example}" \
+    GUARDARA_SCAN_DATA="${SCAN_DATA:-}" GUARDARA_SCAN_IMAGES="${SCAN_IMAGES:-}" \
     bash "$SETUP" >"$T/out" 2>&1
   rc=$?
 }
@@ -132,6 +133,8 @@ for cloud in aws azure gcp; do
   check '! has "$T/root/etc/guardara/scanner.env" "gas_"'
   check 'has "$T/fake/systemctl.log" "enable guardara-scanner.service guardara-scanner-update.timer"'
   check 'has "$T/fake/systemctl.log" "start guardara-scanner.service"'
+  check 'has "$T/root/etc/guardara/scanner.env" "GUARDARA_HOSTED_DATA=0"'   # S3 and ECR are off by default
+  check 'has "$T/root/etc/guardara/scanner.env" "GUARDARA_HOSTED_IMAGES=0"'
   case "$cloud" in
     aws)
       check 'bodies | grep -q "\"account\": \"111122223333\", \"region\": \"us-west-2\", \"instance\": \"i-0abc\""'
@@ -146,6 +149,35 @@ for cloud in aws azure gcp; do
   esac
   rm -rf "$T"
 done
+
+name="S3 and ECR scans on AWS when the template turns them on"
+world
+SCAN_DATA=true SCAN_IMAGES=true run_setup aws "$CODE"
+check '[ $rc -eq 0 ]'
+check 'has "$T/root/etc/guardara/scanner.env" "GUARDARA_HOSTED_DATA=1"'
+check 'has "$T/root/etc/guardara/scanner.env" "GUARDARA_HOSTED_IMAGES=1"'
+check 'has "$T/root/etc/guardara/scanner.env" "GUARDARA_HOSTED_DISKS=1"'
+check 'has "$T/out" "scans (disk, S3, ECR) in us-west-2"'
+rm -rf "$T"
+name="S3 only"
+world
+SCAN_DATA=true SCAN_IMAGES=false run_setup aws "$CODE"
+check '[ $rc -eq 0 ]'
+check 'has "$T/root/etc/guardara/scanner.env" "GUARDARA_HOSTED_DATA=1"'
+check 'has "$T/root/etc/guardara/scanner.env" "GUARDARA_HOSTED_IMAGES=0"'
+rm -rf "$T"
+name="S3 and ECR scans are AWS only"
+world
+SCAN_DATA=true run_setup gcp "$CODE"
+check '[ $rc -ne 0 ] && has "$T/out" "S3 and ECR scans run on AWS only"'
+check '[ ! -e "$T/root/etc/guardara/scanner-token" ]'
+rm -rf "$T"
+name="a bad S3 or ECR setting stops setup before it registers"
+world
+SCAN_IMAGES=yes run_setup aws "$CODE"
+check '[ $rc -ne 0 ] && has "$T/out" "must be true or false"'
+check '[ -z "$(bodies)" ]'
+rm -rf "$T"
 
 name="the generated scripts start the scanner with the token"
 world

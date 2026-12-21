@@ -4,7 +4,8 @@ An optional disk scanner for a cloud account connected to [Guardara AI](https://
 small VM in your own AWS account, Azure subscription or Google Cloud project. It snapshots the
 disks of the VMs in its region, reads the snapshots there with its own permissions, deletes them,
 and sends Guardara AI the results only (packages, vulnerabilities, OS configuration checks, leaked
-keys, malware indicators). Disk contents never leave your account.
+keys, malware indicators). Disk contents never leave your account. On AWS it can also take the
+account's S3 and ECR scans, the same way ([below](#s3-and-ecr-scans-aws-optional)).
 
 Without it, Guardara AI still scans the account's configuration, and Guardara's own scanners take
 its disk scans where Guardara runs them. With a scanner VM the disk scans run in your account
@@ -69,6 +70,19 @@ a bigger size.
 The registration works only from the account it was made for: a VM in another account, subscription
 or project is refused, and the code stays usable for the right one.
 
+### S3 and ECR scans (AWS, optional)
+
+On AWS the same VM can also take the account's S3 and ECR scans in its region, so they run in your
+account too: add `ScanData=true` (sample the S3 buckets for sensitive data) and `ScanImages=true`
+(scan the ECR images, and the Lambda packages, that run in the region) to `--parameter-overrides`.
+Both are off unless you turn them on. Turn them on in Guardara AI as well (the account's S3 and ECR
+scans), or the VM has nothing of that kind to take. With `ScanImages=true`, pick at least
+`t3.large` (`InstanceType=t3.large`): the image scanner keeps its own copy of the vulnerability
+advisories in memory, beside the disk scanner's.
+
+Changing either one changes the VM's setup, so AWS replaces the instance and it registers again:
+make a new code on the account's page first (see [Replace it](#replace-it)).
+
 ## What it is allowed to do
 
 The templates give the VM only what disk scanning needs:
@@ -77,7 +91,10 @@ The templates give the VM only what disk scanning needs:
   tagged `guardara-scan` and delete only those; attach them to itself only; use KMS keys through
   EC2 for encrypted volumes; and the IAM reads that tell Guardara AI whose access key it found on a
   disk (`GetAccessKeyLastUsed`, the user's and groups' policies). `AmazonSSMManagedInstanceCore`
-  lets you reach it with Session Manager.
+  lets you reach it with Session Manager. Only with `ScanData=true`: list the buckets and their
+  public access block and read their objects (`s3:GetObject`), using KMS keys through S3. Only with
+  `ScanImages=true`: pull ECR images in its region, list ECS tasks and Lambda functions there and
+  read their code and layers, using KMS keys through ECR. Nothing it reads is written anywhere.
 - **Azure**: two custom roles. *Guardara Scanner VM Disk Reader* (read VMs and disks) on the
   subscription, and *Guardara Scanner VM Disk Operator* (make, attach and delete snapshots and
   disks) on the scanner's own resource group only.
